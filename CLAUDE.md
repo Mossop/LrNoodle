@@ -7,7 +7,9 @@ Immich compatible; the spec is at `https://gallery.clantownsend.com/api/spec.jso
 
 - `LrNoodle.lrdevplugin/`
   - `Provider.lua`: the publish service provider. Lightroom callbacks, the settings dialog, and the
-    publishing, deletion and album logic.
+    publishing, deletion, album and verification logic.
+  - `VerifyRemote.lua`: the Verify Remote Status menu item. Runs `Provider.verifyService` for each of the
+    plugin's publish services and reports the result.
   - `API.lua`: all server communication. Every call returns `T | Error`.
   - `Sidecar.lua`: builds XMP sidecars for videos from Lightroom metadata, filtered by the publish settings,
     and tag-only sidecars for photos with people.
@@ -57,6 +59,12 @@ Use mise tasks, not the tools directly: `mise r test`, `mise r stylua`, `mise r 
   sidecar isn't overwritten.
 - `DELETE /assets` moves to the trash unless `force = true`.
 - Validation errors return `message` as an array of strings.
+- Assets can't be searched by their metadata, and `hasMetadata` is true even for assets with none, so finding
+  the service's assets means reading `GET /assets/{id}/metadata` for each one. The sync stream would give
+  the metadata in one request but rejects API keys.
+- `POST /search/metadata` only returns `nextCursor` when the request has a `filter` or `orderBy`. `json.lua`
+  encodes an empty table as an array, so `searchAssets` always sends `orderBy`. With an order the search
+  includes trashed assets, which `searchAssets` drops, and leaves out locked ones.
 
 ## Publishing design
 

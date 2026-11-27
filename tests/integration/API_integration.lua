@@ -396,6 +396,60 @@ describe("API against a real server", function()
       assert.are.equal("duplicate", added[1].error)
       assert.is_false(added[2].success)
     end)
+
+    it("lists an album's assets", function()
+      local first = upload()
+      local second = upload()
+      upload()
+      local album = ok(api:createAlbum("Listed"))
+      ok(api:addAssetsToAlbum(album.id, { first, second }))
+
+      local ids = {}
+      for _, asset in ipairs(ok(api:getAlbumAssets(album.id))) do
+        table.insert(ids, asset.id)
+      end
+      assert.same(sorted({ first, second }), sorted(ids))
+    end)
+  end)
+
+  describe("searching", function()
+    -- The IDs of every asset the search finds.
+    ---@return { [string]: boolean }
+    local function searched()
+      local ids = {}
+      for _, asset in ipairs(ok(api:searchAssets())) do
+        ids[asset.id] = true
+      end
+      return ids
+    end
+
+    it("finds every asset except those in the trash", function()
+      local timeline = upload()
+      local archived = upload()
+      local hidden = upload()
+      local trashed = upload()
+      ok(setup:request("PUT", "/assets", { ids = { archived }, visibility = "archive" }))
+      ok(setup:request("PUT", "/assets", { ids = { hidden }, visibility = "hidden" }))
+      ok(api:deleteAssets({ trashed }))
+
+      local ids = searched()
+
+      assert.is_true(ids[timeline])
+      assert.is_true(ids[archived])
+      assert.is_true(ids[hidden])
+      assert.is_nil(ids[trashed])
+    end)
+
+    it("reads the plugin's metadata", function()
+      local source = { publishService = "service", photoUuid = "photo" }
+      local path = server.photo()
+      local withSource = ok(api:uploadAsset(path, "photo.jpg", dates, source)).id
+      os.remove(path)
+      local without = upload()
+
+      assert.same(source, ok(api:getUploadSource(withSource)))
+      assert.is_false(ok(api:getUploadSource(without)))
+    end)
   end)
 
   describe("shared spaces", function()

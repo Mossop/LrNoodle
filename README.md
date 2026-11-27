@@ -84,6 +84,21 @@ A photo is only moved to the gallery's trash if nothing else is using it. It is 
 
 If the plugin can't check, it keeps the photo rather than risk trashing something still in use.
 
+## Verifying the gallery
+
+**File › Plug-in Extras › Verify Remote Status** checks every Noodle Gallery publish service against the
+gallery and fixes what it can:
+
+- Photos whose asset has been deleted from the gallery, or whose collection's album has been deleted, are
+  marked to be republished.
+- Each published album gets any of its collection's photos it is missing, and photos from Lightroom that
+  aren't in its collection are removed. Photos added to the album in the gallery are left alone.
+- Assets uploaded by the service that no published photo uses any more are moved to the gallery's trash,
+  unless they are in use as described above.
+
+It looks at every asset in your gallery, so it can take a while for a large library. Assets in the locked
+folder aren't checked.
+
 ## Videos
 
 Lightroom doesn't embed metadata in exported videos, so the plugin uploads videos with an XMP sidecar file

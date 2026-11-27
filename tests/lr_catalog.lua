@@ -105,8 +105,9 @@ function M.newCollection(id, name, remoteId, publishedPhotos)
   return collection
 end
 
-function M.newService(collections)
-  local service = { collections = collections }
+-- The settings are what getPublishSettings returns.
+function M.newService(collections, settings)
+  local service = { collections = collections, settings = settings or {} }
 
   for _, collection in ipairs(collections) do
     collection.service = service
@@ -117,6 +118,9 @@ function M.newService(collections)
   end
   function service:getChildCollections()
     return self.collections
+  end
+  function service:getPublishSettings()
+    return self.settings
   end
 
   return service

@@ -2,6 +2,7 @@ local lr = require("lr_stubs")
 local catalog = require("lr_catalog")
 local json = require("json")
 local Provider = require("Provider")
+local ProgressScope = require("ProgressScope")
 
 local settings = { url = "https://gallery.example.com", apiKey = "secret", serviceId = "service-uuid" }
 
@@ -1933,6 +1934,241 @@ describe("Provider", function()
         Provider.deletePublishedCollection(settings, info())
       end, "The API key was rejected by the gallery.")
       assert.are.equal(4, #lr.http.requests)
+    end)
+  end)
+
+  describe("verifyService", function()
+    local photo, otherPhoto, collection, other, service
+
+    before_each(function()
+      photo = newPhoto(1)
+      otherPhoto = newPhoto(2)
+      collection = newCollection(10, "Holiday", "album", { newPublishedPhoto(photo, "asset") })
+      other = newCollection(11, "Other", "otherAlbum", { newPublishedPhoto(otherPhoto, "otherAsset") })
+      service = newService({ collection, other }, settings)
+    end)
+
+    local function verify()
+      local outcome
+      ProgressScope.new("Verify", 1, function(scope)
+        outcome = { pcall(Provider.verifyService, service, scope) }
+      end)
+      if not outcome[1] then
+        error(outcome[2], 0)
+      end
+      return outcome[2]
+    end
+
+    -- Responds to a search finding the given assets.
+    local function found(...)
+      local items = {}
+      for _, id in ipairs({ ... }) do
+        table.insert(items, { id = id })
+      end
+      lr.respondJson(200, { assets = { items = items } })
+    end
+
+    -- Responds to a metadata lookup for an asset uploaded by the given service.
+    local function uploadedBy(serviceId)
+      lr.respondJson(200, { { key = "LrNoodle", value = { publishService = serviceId, photoUuid = "uuid-9" } } })
+    end
+
+    local function albumsMatch()
+      albumExists()
+      found("asset")
+      albumExists()
+      found("otherAsset")
+    end
+
+    it("changes nothing when the gallery matches", function()
+      found("asset", "otherAsset")
+      albumsMatch()
+
+      assert.are.same({ trashed = 0, republish = 0 }, verify())
+      assert.are.same({
+        "POST /search/metadata",
+        "GET /albums/album",
+        "POST /search/metadata",
+        "GET /albums/otherAlbum",
+        "POST /search/metadata",
+      }, calls())
+      assert.are.same({ albumIds = { any = { "album" } } }, requestBody(3).filter)
+      assert.are.same({}, lr.catalog.writeActions)
+    end)
+
+    it("trashes unused assets the service uploaded", function()
+      found("asset", "otherAsset", "orphan", "otherService", "manual")
+      uploadedBy("service-uuid")
+      uploadedBy("another-service")
+      lr.respondJson(200, {})
+      albumExists()
+      found("asset", "orphan", "manual")
+      lr.respondJson(200, { { id = "orphan", success = true } })
+      albumExists()
+      found("otherAsset")
+      noSpaces()
+      lr.respondJson(200, {})
+      lr.respond({ status = 204 })
+
+      assert.are.same({ trashed = 1, republish = 0 }, verify())
+      assert.are.same({
+        "POST /search/metadata",
+        "GET /assets/orphan/metadata",
+        "GET /assets/otherService/metadata",
+        "GET /assets/manual/metadata",
+        "GET /albums/album",
+        "POST /search/metadata",
+        "DELETE /albums/album/assets",
+        "GET /albums/otherAlbum",
+        "POST /search/metadata",
+        "POST /assets/spaces",
+        "GET /albums?assetId=orphan",
+        "DELETE /assets",
+      }, calls())
+      -- Assets added to the album in the gallery stay.
+      assert.are.same({ ids = { "orphan" } }, requestBody(7))
+      assert.are.same({ ids = { "orphan" }, force = false }, requestBody(12))
+      assert.is_truthy(lr.logged("was uploaded by this service for photo uuid-9 but is not used"))
+    end)
+
+    describe("keeps unused assets used outside Lightroom", function()
+      before_each(function()
+        found("asset", "otherAsset", "orphan")
+        uploadedBy("service-uuid")
+        albumsMatch()
+      end)
+
+      it("in a shared space", function()
+        lr.respondJson(200, { assets = { { assetId = "orphan", spaceIds = { "family" } } } })
+
+        assert.are.same({ trashed = 0, republish = 0 }, verify())
+        assert.are.equal("POST /assets/spaces", calls()[#calls()])
+      end)
+
+      it("in an album not published from Lightroom", function()
+        noSpaces()
+        lr.respondJson(200, { { id = "handmade", albumName = "Favourites" } })
+
+        assert.are.same({ trashed = 0, republish = 0 }, verify())
+        assert.are.equal("GET /albums?assetId=orphan", calls()[#calls()])
+      end)
+    end)
+
+    it("adds missing assets to albums and removes those not in the collection", function()
+      found("asset", "otherAsset")
+      albumExists()
+      found("otherAsset")
+      lr.respondJson(200, { { id = "asset", success = true } })
+      lr.respondJson(200, { { id = "otherAsset", success = true } })
+      albumExists()
+      found("otherAsset")
+
+      assert.are.same({ trashed = 0, republish = 0 }, verify())
+      assert.are.same({
+        "POST /search/metadata",
+        "GET /albums/album",
+        "POST /search/metadata",
+        "PUT /albums/album/assets",
+        "DELETE /albums/album/assets",
+        "GET /albums/otherAlbum",
+        "POST /search/metadata",
+      }, calls())
+      assert.are.same({ ids = { "asset" } }, requestBody(4))
+      assert.are.same({ ids = { "otherAsset" } }, requestBody(5))
+    end)
+
+    it("republishes a photo whose asset an album rejects", function()
+      found("asset", "otherAsset")
+      albumExists()
+      found()
+      lr.respondJson(200, { { id = "asset", success = false, error = "no_permission" } })
+      albumExists()
+      found("otherAsset")
+
+      assert.are.same({ trashed = 0, republish = 1 }, verify())
+      assert.is_true(collection.publishedPhotos[1].edited)
+    end)
+
+    it("republishes photos whose asset no longer exists", function()
+      found("otherAsset")
+      lr.respond({ status = 404 })
+      albumExists()
+      found()
+      albumExists()
+      found("otherAsset")
+
+      assert.are.same({ trashed = 0, republish = 1 }, verify())
+      -- The missing asset isn't added to the album.
+      assert.are.same({
+        "POST /search/metadata",
+        "GET /assets/asset",
+        "GET /albums/album",
+        "POST /search/metadata",
+        "GET /albums/otherAlbum",
+        "POST /search/metadata",
+      }, calls())
+      assert.is_true(collection.publishedPhotos[1].edited)
+      assert.is_false(other.publishedPhotos[1].edited)
+      assert.are.same({ "Update Published Photos" }, lr.catalog.writeActions)
+    end)
+
+    it("doesn't count photos that are already edited", function()
+      collection.publishedPhotos[1].edited = true
+      found("otherAsset")
+      lr.respond({ status = 404 })
+      albumExists()
+      found()
+      albumExists()
+      found("otherAsset")
+
+      assert.are.same({ trashed = 0, republish = 0 }, verify())
+      assert.are.same({}, lr.catalog.writeActions)
+    end)
+
+    it("leaves photos whose asset is in the trash", function()
+      found("otherAsset")
+      lr.respondJson(200, { id = "asset", isTrashed = true })
+      albumExists()
+      found()
+      albumExists()
+      found("otherAsset")
+
+      assert.are.same({ trashed = 0, republish = 0 }, verify())
+      assert.is_false(collection.publishedPhotos[1].edited)
+      assert.is_truthy(lr.logged("is in the trash but still used by a published photo"))
+    end)
+
+    it("republishes the photos of a collection whose album no longer exists", function()
+      found("asset", "otherAsset")
+      lr.respond({ status = 404 })
+      albumExists()
+      found("otherAsset")
+
+      assert.are.same({ trashed = 0, republish = 1 }, verify())
+      assert.are.same({
+        "POST /search/metadata",
+        "GET /albums/album",
+        "GET /albums/otherAlbum",
+        "POST /search/metadata",
+      }, calls())
+      assert.is_true(collection.publishedPhotos[1].edited)
+      assert.is_false(other.publishedPhotos[1].edited)
+    end)
+
+    it("throws on failure after saving the photos to republish", function()
+      found("otherAsset")
+      lr.respond({ status = 404 })
+      lr.respond({ status = 401 })
+
+      assert.has_error(verify, "The API key was rejected by the gallery.")
+      assert.is_true(collection.publishedPhotos[1].edited)
+    end)
+
+    it("requires the service to have an ID", function()
+      service.settings = { url = settings.url, apiKey = settings.apiKey }
+
+      assert.has_error(verify, "Open and save this publish service's settings before publishing.")
+      assert.are.equal(0, #lr.http.requests)
     end)
   end)
 end)

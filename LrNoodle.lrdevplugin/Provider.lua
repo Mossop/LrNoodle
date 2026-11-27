@@ -233,7 +233,7 @@ end
 --- Lists the service's published photos and albums in one pass over its
 --- collections. Photos that have never been published are ignored.
 ---@param publishService LrPublishService
----@param exclude LrPublishedCollection
+---@param exclude LrPublishedCollection?
 ---@return ServiceContents
 local function serviceContents(publishService, exclude)
   ---@type ServiceContents
@@ -245,7 +245,7 @@ local function serviceContents(publishService, exclude)
       contents.albums[tostring(albumId)] = collection:getName()
     end
 
-    local excluded = collection.localIdentifier == exclude.localIdentifier
+    local excluded = exclude ~= nil and collection.localIdentifier == exclude.localIdentifier
     for _, published in ipairs(collection:getPublishedPhotos()) do
       local remoteId = published:getRemoteId()
       if remoteId then
@@ -1236,6 +1236,238 @@ function Provider.deletePublishedCollection(publishSettings, info)
   if Utils.isError(deleted) then
     error(Utils.errorString(deleted))
   end
+end
+
+------------------------ Verifying
+
+--- What verifying a publish service changed.
+---@class VerifyResult
+---@field trashed number Assets moved to the trash.
+---@field republish number Published photos marked to be republished.
+
+-- The steps verifyService reports progress for.
+local VERIFY_STEPS = 5
+
+--- Throws the error, if it is one, otherwise returns the result.
+---@generic T
+---@param result T | Error
+---@return T
+local function orThrow(result)
+  if Utils.isError(result) then
+    error(Utils.errorString(result), 0)
+  end
+  return result
+end
+
+--- Like ProgressScope:ipairs but advances by one for an empty list, whose
+--- progress can't be calculated.
+---@generic T
+---@param scope ProgressScope
+---@param list T[]
+---@param func fun(scope: ProgressScope, index: number, item: T)
+local function eachWithProgress(scope, list, func)
+  if #list == 0 then
+    scope:advance()
+  else
+    scope:ipairs(list, func)
+  end
+end
+
+--- Makes the gallery match the publish service: published photos whose asset
+--- or album is gone are marked to be republished, the collections' albums get
+--- the assets they should have and lose those they shouldn't, and assets the
+--- service uploaded that no published photo uses are moved to the trash unless
+--- they are used outside Lightroom. Throws if anything fails, after applying
+--- the catalog changes made so far.
+---@param publishService LrPublishService
+---@param scope ProgressScope Advanced by one when done.
+---@return VerifyResult
+function Provider.verifyService(publishService, scope)
+  local settings = publishService:getPublishSettings() --[[@as PublishSettings]]
+  local serviceId = settings.serviceId or ""
+  if serviceId == "" then
+    logger:warn("The publish service has no ID")
+    orThrow(Utils.throw("noServiceId"))
+  end
+
+  logger:info("Verifying publish service", serviceId, "for", settings.url)
+
+  local api = API.new(settings)
+  local contents = serviceContents(publishService, nil)
+
+  ---@type VerifyResult
+  local result = { trashed = 0, republish = 0 }
+  ---@type PublishedPhotoUpdate[]
+  local updates = {}
+  ---@type { [LrPublishedPhoto]: boolean }
+  local marked = {}
+
+  ---@param published LrPublishedPhoto
+  ---@param reason string
+  local function republish(published, reason)
+    if published:getEditedFlag() or marked[published] then
+      return
+    end
+    marked[published] = true
+    result.republish = result.republish + 1
+    logger:debug("Photo", published:getPhoto().localIdentifier, reason, "so marking it edited")
+    table.insert(updates, { published = published, edited = true })
+  end
+
+  local success, failure = LrFunctionContext.pcallWithContext("verifyService", function()
+    scope:childScope(VERIFY_STEPS, function(steps)
+      local listed = orThrow(api:searchAssets()) --[[@as Asset[] ]]
+      logger:debug("The gallery has", #listed, "assets")
+
+      ---@type { [string]: boolean }
+      local onServer = {}
+      ---@type string[]
+      local unreferenced = {}
+      for _, asset in ipairs(listed) do
+        onServer[asset.id] = true
+        if not contents.byAsset[asset.id] then
+          table.insert(unreferenced, asset.id)
+        end
+      end
+      steps:advance()
+
+      -- The search leaves out assets in the trash or the locked folder, so
+      -- check those the service uses individually.
+      ---@type string[]
+      local unlisted = {}
+      for id in pairs(contents.byAsset) do
+        if not onServer[id] then
+          table.insert(unlisted, id)
+        end
+      end
+      table.sort(unlisted)
+
+      eachWithProgress(steps, unlisted, function(_, _, id)
+        local found = orThrow(api:findAsset(id)) --[[@as Asset | false]]
+        if not found then
+          for _, published in ipairs(contents.byAsset[id]) do
+            republish(published, "uses asset " .. id .. " which no longer exists")
+          end
+        elseif found.isTrashed then
+          logger:warn("Asset", id, "is in the trash but still used by a published photo")
+        end
+      end)
+
+      -- Assets the service uploaded that no published photo uses any more.
+      ---@type string[]
+      local orphans = {}
+      ---@type { [string]: boolean }
+      local isOrphan = {}
+      eachWithProgress(steps, unreferenced, function(_, _, id)
+        local source = orThrow(api:getUploadSource(id)) --[[@as UploadSource | false]]
+        if source and source.publishService == serviceId then
+          logger:debug("Asset", id, "was uploaded by this service for photo", source.photoUuid, "but is not used")
+          table.insert(orphans, id)
+          isOrphan[id] = true
+        end
+      end)
+
+      eachWithProgress(steps, Utils.listCollections(publishService), function(_, _, collection)
+        local remoteId = collection:getRemoteId()
+        if not remoteId then
+          logger:debug("Collection", collection:getName(), "has no album yet")
+          return
+        end
+        local albumId = tostring(remoteId)
+
+        local album = api:getAlbum(albumId)
+        if Utils.isError(album) and Utils.error(album).code == "notFound" then
+          logger:warn("Album", albumId, "for collection", collection:getName(), "no longer exists")
+          for _, published in ipairs(collection:getPublishedPhotos()) do
+            if published:getRemoteId() then
+              republish(published, "is in collection " .. collection:getName() .. " whose album no longer exists")
+            end
+          end
+          return
+        end
+        orThrow(album)
+
+        ---@type { [string]: boolean }
+        local inAlbum = {}
+        for _, asset in
+          ipairs(orThrow(api:getAlbumAssets(albumId)) --[[@as Asset[] ]])
+        do
+          inAlbum[asset.id] = true
+        end
+
+        ---@type { [string]: LrPublishedPhoto[] }
+        local expected = {}
+        ---@type string[]
+        local toAdd = {}
+        for _, published in ipairs(collection:getPublishedPhotos()) do
+          local publishedId = published:getRemoteId()
+          if publishedId then
+            local id = tostring(publishedId)
+            if not expected[id] then
+              expected[id] = {}
+              if onServer[id] and not inAlbum[id] then
+                table.insert(toAdd, id)
+              end
+            end
+            table.insert(expected[id], published)
+          end
+        end
+
+        -- Only assets from Lightroom are removed, so assets added to the album
+        -- in the gallery stay.
+        ---@type string[]
+        local toRemove = {}
+        for id in pairs(inAlbum) do
+          if not expected[id] and (contents.byAsset[id] or isOrphan[id]) then
+            table.insert(toRemove, id)
+          end
+        end
+        table.sort(toRemove)
+
+        if #toAdd > 0 then
+          logger:debug("Adding missing assets to album", albumId, table.concat(toAdd, ", "))
+          for _, added in
+            ipairs(orThrow(api:addAssetsToAlbum(albumId, toAdd)) --[[@as BulkIdResult[] ]])
+          do
+            if not added.success and added.error ~= "duplicate" and expected[added.id] then
+              logger:warn("Album", albumId, "rejected asset", added.id, added.error)
+              for _, published in ipairs(expected[added.id]) do
+                republish(published, "could not be added to album " .. albumId)
+              end
+            end
+          end
+        end
+
+        if #toRemove > 0 then
+          logger:debug("Removing assets not in the collection from album", albumId, table.concat(toRemove, ", "))
+          for _, removed in
+            ipairs(orThrow(api:removeAssetsFromAlbum(albumId, toRemove)) --[[@as BulkIdResult[] ]])
+          do
+            if not removed.success then
+              logger:warn("Album", albumId, "failed to remove asset", removed.id, removed.error)
+            end
+          end
+        end
+      end)
+
+      local deletable = withoutAssetsUsedElsewhere(api, orphans, contents.albums, contents.albums)
+      if #deletable > 0 then
+        logger:debug("Moving unused assets to the trash", table.concat(deletable, ", "))
+        orThrow(api:deleteAssetsIfExists(deletable))
+        result.trashed = #deletable
+      end
+      steps:advance()
+    end)
+  end)
+
+  applyUpdates(updates)
+
+  if not success then
+    error(failure, 0)
+  end
+
+  logger:info("Verified publish service", serviceId, "trashed", result.trashed, "republishing", result.republish)
+  return result
 end
 
 ------------------------ UI

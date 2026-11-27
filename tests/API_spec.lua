@@ -350,6 +350,75 @@ describe("API", function()
     end)
   end)
 
+  describe("searchAssets", function()
+    it("follows the cursor through every page", function()
+      lr.respondJson(200, { assets = { items = { { id = "a" }, { id = "b" } }, nextCursor = "next" } })
+      lr.respondJson(200, { assets = { items = { { id = "c" } } } })
+
+      local assets = newApi():searchAssets()
+
+      assert.are.same({ { id = "a" }, { id = "b" }, { id = "c" } }, assets)
+      assert.are.equal("POST", request(1).method)
+      assert.are.equal("https://gallery.example.com/api/search/metadata", request(1).url)
+      assert.are.same({ orderBy = { field = "fileCreatedAt", direction = "asc" }, size = 1000 }, body(1))
+      assert.are.same(
+        { orderBy = { field = "fileCreatedAt", direction = "asc" }, size = 1000, cursor = "next" },
+        body(2)
+      )
+    end)
+
+    it("leaves out assets in the trash", function()
+      lr.respondJson(200, { assets = { items = { { id = "a", isTrashed = true }, { id = "b", isTrashed = false } } } })
+
+      assert.are.same({ { id = "b", isTrashed = false } }, newApi():searchAssets())
+    end)
+
+    it("lists an album's assets", function()
+      lr.respondJson(200, { assets = { items = { { id = "a" } } } })
+
+      assert.are.same({ { id = "a" } }, newApi():getAlbumAssets("album"))
+      assert.are.same({ albumIds = { any = { "album" } } }, body(1).filter)
+    end)
+
+    it("returns errors", function()
+      lr.respondJson(200, { assets = { items = { { id = "a" } }, nextCursor = "next" } })
+      lr.respond({ status = 500 })
+
+      assert.is_true(Utils.isError(newApi():searchAssets()))
+    end)
+
+    it("rejects unexpected responses", function()
+      lr.respondJson(200, { albums = {} })
+
+      assert.is_true(Utils.isError(newApi():searchAssets()))
+    end)
+  end)
+
+  describe("getUploadSource", function()
+    it("finds the plugin's metadata", function()
+      lr.respondJson(200, {
+        { key = "mobile-app", value = { iCloudId = "x" } },
+        { key = "LrNoodle", value = source },
+      })
+
+      assert.are.same(source, newApi():getUploadSource("asset"))
+      assert.are.equal("GET", request(1).method)
+      assert.are.equal("https://gallery.example.com/api/assets/asset/metadata", request(1).url)
+    end)
+
+    it("returns false for an asset without it", function()
+      lr.respondJson(200, {})
+
+      assert.is_false(newApi():getUploadSource("asset"))
+    end)
+
+    it("returns errors", function()
+      lr.respond({ status = 404 })
+
+      assert.are.equal("notFound", Utils.error(newApi():getUploadSource("asset")).code)
+    end)
+  end)
+
   it("finds the albums containing an asset", function()
     lr.respondJson(200, { { id = "album", albumName = "Holiday" } })
 

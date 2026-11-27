@@ -177,6 +177,79 @@ function API:assetExists(id)
   return asset ~= false
 end
 
+-- The most assets the server returns in one page of search results.
+local SEARCH_PAGE = 1000
+
+--- Lists the assets matching a search, excluding those in the trash and those
+--- in the locked folder.
+---@param filter table? A search filter. Leave out for every asset.
+---@return Asset[] | Error
+function API:searchAssets(filter)
+  ---@type Asset[]
+  local assets = {}
+  ---@type string?
+  local cursor
+
+  repeat
+    -- The server only pages by cursor when the request has a filter or an
+    -- order, and an empty filter would be sent as an array.
+    local result = self:request("POST", "/search/metadata", {
+      filter = filter,
+      orderBy = { field = "fileCreatedAt", direction = "asc" },
+      size = SEARCH_PAGE,
+      cursor = cursor,
+    })
+    if Utils.isError(result) then
+      return Utils.error(result)
+    end
+
+    local response = Utils.result(result)
+    if type(response) ~= "table" or type(response.assets) ~= "table" or type(response.assets.items) ~= "table" then
+      return Utils.throw("serverError", { "unexpected search response" })
+    end
+
+    -- The search includes trashed assets when it has an order.
+    for _, asset in ipairs(response.assets.items) do
+      if not asset.isTrashed then
+        table.insert(assets, asset)
+      end
+    end
+
+    cursor = response.assets.nextCursor
+  until not cursor
+
+  return assets
+end
+
+---@param albumId string
+---@return Asset[] | Error
+function API:getAlbumAssets(albumId)
+  return self:searchAssets({ albumIds = { any = { albumId } } })
+end
+
+--- The "LrNoodle" metadata the plugin stored when it uploaded the asset.
+---@param id string
+---@return UploadSource | false | Error # False if the asset has none.
+function API:getUploadSource(id)
+  local result = self:request("GET", "/assets/" .. id .. "/metadata")
+  if Utils.isError(result) then
+    return Utils.error(result)
+  end
+
+  local items = Utils.result(result)
+  if type(items) ~= "table" then
+    return Utils.throw("serverError", { "unexpected metadata response" })
+  end
+
+  for _, item in ipairs(items) do
+    if item.key == "LrNoodle" and type(item.value) == "table" then
+      return item.value
+    end
+  end
+
+  return false
+end
+
 ---@param ids string[]
 ---@return true | Error
 function API:restoreAssets(ids)

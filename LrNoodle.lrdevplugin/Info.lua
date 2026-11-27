@@ -9,6 +9,13 @@ return {
 
   LrPluginInfoProvider = "PluginInfo.lua",
 
+  LrExportMenuItems = {
+    {
+      title = LOC("$$$/LrNoodle/VerifyMenu=Verify Remote Status"),
+      file = "VerifyRemote.lua",
+    },
+  },
+
   LrExportServiceProvider = {
     title = LOC("$$$/LrNoodle/ServiceTitle=Noodle Gallery"),
     file = "Provider.lua",

@@ -20,6 +20,7 @@ M.modules = {
   LrApplication = {},
   LrColor = {},
   LrDate = {},
+  LrDialogs = {},
   LrErrors = {},
   LrExportSettings = {},
   LrFileUtils = {},
@@ -224,10 +225,23 @@ function M.reset()
     currentTime = 0,
   }
 
+  -- Every message shown with LrDialogs.message: { message, info, style }
+  M.dialogs = {}
+  M.modules.LrDialogs.message = function(message, info, style)
+    table.insert(M.dialogs, { message = message, info = info, style = style })
+  end
+
   M.catalog = {
     hasWriteAccess = false,
     writeActions = {},
+    -- The plugin's publish services.
+    publishServices = {},
   }
+
+  function M.catalog:getPublishServices(pluginId)
+    assert(pluginId == _PLUGIN.id, "Expected the plugin's own publish services")
+    return self.publishServices
+  end
 
   function M.catalog:withWriteAccessDo(action, func)
     table.insert(self.writeActions, action)
@@ -397,6 +411,8 @@ function import(name) -- luacheck: ignore
   end
   return module
 end
+
+_PLUGIN = { id = "org.pixelbin.lrnoodle-dev" } -- luacheck: ignore
 
 function LOC(str, ...) -- luacheck: ignore
   local value = str:match("^%$%$%$/[^=]*=(.*)$") or str
