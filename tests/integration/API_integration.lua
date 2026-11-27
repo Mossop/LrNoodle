@@ -249,6 +249,9 @@ describe("API against a real server", function()
         isFavorite = true,
         visibility = "archive",
       }))
+      -- The edit is written to a sidecar that is then read back, which can
+      -- drop a tag added in the meantime.
+      server.waitForJobs(setup)
       local tag = ok(setup:request("POST", "/tags", { name = tagName }))
       ok(setup:request("PUT", "/tags/" .. tag.id .. "/assets", { ids = { id } }))
 

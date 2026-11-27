@@ -216,6 +216,7 @@ describe("API", function()
         "notFound",
         errorFor({ status = 400, body = json.encode({ message = "Not found or no asset.read access" }) }).code
       )
+      assert.are.equal("notFound", errorFor({ status = 400, body = json.encode({ message = "Asset not found" }) }).code)
     end)
 
     it("includes the server message", function()

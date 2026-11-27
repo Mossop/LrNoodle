@@ -77,8 +77,10 @@ local function parseResponse(body, headers)
   end
 
   -- The server reports some missing items, such as deleted assets, as a bad
-  -- request rather than not found.
-  if status == 400 and string.match(message, "^Not found") then
+  -- request rather than not found: "Not found or no asset.read access" when
+  -- the access check fails, or "Asset not found" when an asset is deleted
+  -- after the access check passed.
+  if status == 400 and (string.match(message, "^Not found") or string.match(message, "^%a+ not found$")) then
     logger:debug("Server reported item not found", body)
     return Utils.throw("notFound")
   end

@@ -47,7 +47,8 @@ Use mise tasks, not the tools directly: `mise r test`, `mise r stylua`, `mise r 
 
 ## Server quirks
 
-- Missing assets and albums are sometimes reported as `400 {"message":"Not found ..."}` rather than 404.
+- Missing assets and albums are sometimes reported as `400 {"message":"Not found ..."}` or, for an asset deleted mid-request, `400 {"message":"Asset not found"}`
+  rather than 404.
   `parseResponse` maps these to `notFound`.
 - Uploads return `status = "duplicate"` with an existing asset's ID when the server already has an
   identical file. That asset may not have been uploaded by the plugin, so the upload that matched it uses

@@ -178,6 +178,31 @@ function M.waitFor(what, check)
   error("Timed out waiting for " .. what, 2)
 end
 
+-- Background jobs, such as writing a sidecar and reading it back after an edit,
+-- can overwrite a later edit that they race with. This waits up to 10 seconds
+-- for every job queue to be empty. The queues are checked twice in a row since
+-- a finishing job can queue another.
+---@param api API An API with permission to read the queues.
+function M.waitForJobs(api)
+  local Utils = require("Utils")
+  local idleChecks = 0
+  M.waitFor("the server's background jobs", function()
+    local queues = api:request("GET", "/queues")
+    if Utils.isError(queues) then
+      error("Reading the job queues failed: " .. Utils.errorString(queues), 3)
+    end
+    for _, queue in ipairs(Utils.result(queues)) do
+      local stats = queue.statistics
+      if stats.active + stats.waiting + stats.delayed > 0 then
+        idleChecks = 0
+        return false
+      end
+    end
+    idleChecks = idleChecks + 1
+    return idleChecks >= 2
+  end)
+end
+
 -- A forced deletion isn't always visible straight away on a slow server, so
 -- this waits up to 10 seconds for the asset to go.
 ---@param api API
