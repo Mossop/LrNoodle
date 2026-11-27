@@ -1222,17 +1222,19 @@ function Provider.deletePublishedCollection(publishSettings, info)
 
   logger:debug("Deleting collection", info.name, "with assets", table.concat(ids, ", "))
 
-  local deleted = deleteOrphanedAssets(api, info.publishService, collection, ids)
-  if Utils.isError(deleted) then
-    error(Utils.errorString(deleted))
-  end
-
+  -- The album is deleted first so the assets no longer appear in shared spaces
+  -- that it is linked to, which would otherwise keep them.
   if info.remoteId then
     logger:debug("Deleting album", info.remoteId)
     local result = ignoreMissingAlbum(api:deleteAlbum(tostring(info.remoteId)))
     if Utils.isError(result) then
       error(Utils.errorString(result))
     end
+  end
+
+  local deleted = deleteOrphanedAssets(api, info.publishService, collection, ids)
+  if Utils.isError(deleted) then
+    error(Utils.errorString(deleted))
   end
 end
 

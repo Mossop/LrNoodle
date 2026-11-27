@@ -628,5 +628,37 @@ describe("Provider against a real server", function()
       assert.is_false(isTrashed(kept.remoteId))
       assert.same({ other.remoteId }, albumsFor(kept.remoteId))
     end)
+
+    noodleOnly("trashes assets only in a shared space linked to the album", function()
+      local published = catalog.newPublishedPhoto(catalog.newPhoto(1))
+      local collection = catalog.newCollection(1, "Family", nil, { published })
+      local service = catalog.newService({ collection })
+
+      publish(service, collection)
+      local id = published.remoteId
+      local space = createSpace("Family")
+      ok(setup:request("PUT", "/shared-spaces/" .. space .. "/albums/" .. collection.remoteId))
+
+      deleteCollection(service, collection)
+
+      assert.is_true(isTrashed(id))
+    end)
+
+    noodleOnly("keeps assets added to a shared space linked to the album", function()
+      local published = catalog.newPublishedPhoto(catalog.newPhoto(1))
+      local collection = catalog.newCollection(1, "Family", nil, { published })
+      local service = catalog.newService({ collection })
+
+      publish(service, collection)
+      local id = published.remoteId
+      local space = createSpace("Family")
+      ok(setup:request("PUT", "/shared-spaces/" .. space .. "/albums/" .. collection.remoteId))
+      ok(setup:addAssetsToSpace(space, { id }))
+
+      deleteCollection(service, collection)
+
+      assert.is_false(isTrashed(id))
+      assert.same({ space }, ok(api:getAssetSpaces({ id }))[id])
+    end)
   end)
 end)

@@ -1866,32 +1866,31 @@ describe("Provider", function()
       }
     end
 
-    it("deletes orphaned assets and the album", function()
-      noSpaces()
-      -- The asset is still in the album being deleted, which doesn't count.
-      lr.respondJson(200, { { id = "album", albumName = "Holiday" } })
+    it("deletes the album and then orphaned assets", function()
       lr.respond({ status = 204 })
+      noSpaces()
+      lr.respondJson(200, {})
       lr.respond({ status = 204 })
 
       Provider.deletePublishedCollection(settings, info())
 
       assert.are.same({
+        "DELETE /albums/album",
         "POST /assets/spaces",
         "GET /albums?assetId=orphanAsset",
         "DELETE /assets",
-        "DELETE /albums/album",
       }, calls())
-      assert.are.same({ ids = { "orphanAsset" }, force = false }, requestBody(3))
+      assert.are.same({ ids = { "orphanAsset" }, force = false }, requestBody(4))
     end)
 
     it("keeps assets that are also in another album", function()
-      noSpaces()
-      lr.respondJson(200, { { id = "album", albumName = "Holiday" }, { id = "handmade", albumName = "Favourites" } })
       lr.respond({ status = 204 })
+      noSpaces()
+      lr.respondJson(200, { { id = "handmade", albumName = "Favourites" } })
 
       Provider.deletePublishedCollection(settings, info())
 
-      assert.are.same({ "POST /assets/spaces", "GET /albums?assetId=orphanAsset", "DELETE /albums/album" }, calls())
+      assert.are.same({ "DELETE /albums/album", "POST /assets/spaces", "GET /albums?assetId=orphanAsset" }, calls())
     end)
 
     it("only deletes the album when every asset is shared", function()
@@ -1914,10 +1913,10 @@ describe("Provider", function()
     end)
 
     it("ignores an album already deleted from the server", function()
+      lr.respond({ status = 404 })
       noSpaces()
       lr.respondJson(200, {})
       lr.respond({ status = 204 })
-      lr.respond({ status = 404 })
 
       Provider.deletePublishedCollection(settings, info())
 
@@ -1925,6 +1924,7 @@ describe("Provider", function()
     end)
 
     it("throws on failure so Lightroom reverts", function()
+      lr.respond({ status = 204 })
       noSpaces()
       lr.respondJson(200, {})
       lr.respond({ status = 401 })
@@ -1932,7 +1932,7 @@ describe("Provider", function()
       assert.has_error(function()
         Provider.deletePublishedCollection(settings, info())
       end, "The API key was rejected by the gallery.")
-      assert.are.equal(3, #lr.http.requests)
+      assert.are.equal(4, #lr.http.requests)
     end)
   end)
 end)
