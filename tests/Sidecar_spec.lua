@@ -38,13 +38,21 @@ local function fullPhoto()
   return newPhoto({
     -- 2001-01-02T01:00:00Z
     dateTimeOriginal = 90000,
+    dateTimeOriginalISO8601 = "2001-01-02T03:00:00",
     rating = 4,
     gps = { latitude = 48.8584, longitude = -2.2945 },
     keywords = { newKeyword("Paris", france), newKeyword("Secret", private) },
+    isoSpeedRating = 200,
+    shutterSpeed = 1 / 60,
+    aperture = 2.8,
+    focalLength = 132,
   }, {
     title = "Eiffel & friends",
     caption = 'A "tall" <tower>',
     keywordTagsForExport = "Paris, France, Places",
+    cameraMake = "Canon",
+    cameraModel = "Canon EOS R5",
+    lens = "RF24-105mm F4 L IS USM",
   })
 end
 
@@ -64,7 +72,7 @@ describe("Sidecar", function()
     })
 
     assert.is_truthy(xmp)
-    assert.is_true(contains(xmp, "<exif:DateTimeOriginal>2001-01-02T01:00:00Z</exif:DateTimeOriginal>"))
+    assert.is_true(contains(xmp, "<exif:DateTimeOriginal>2001-01-02T03:00:00</exif:DateTimeOriginal>"))
     assert.is_true(contains(xmp, '<rdf:li xml:lang="x-default">Eiffel &amp; friends</rdf:li>'))
     assert.is_true(contains(xmp, '<rdf:li xml:lang="x-default">A &quot;tall&quot; &lt;tower&gt;</rdf:li>'))
     assert.is_true(contains(xmp, "<xmp:Rating>4</xmp:Rating>"))
@@ -74,6 +82,36 @@ describe("Sidecar", function()
     assert.is_true(contains(xmp, "<rdf:li>Places</rdf:li>"))
     assert.is_true(contains(xmp, "<rdf:li>Places|France|Paris</rdf:li>"))
     assert.is_false(contains(xmp, "Secret"))
+    assert.is_true(contains(xmp, "<tiff:Make>Canon</tiff:Make>"))
+    assert.is_true(contains(xmp, "<tiff:Model>Canon EOS R5</tiff:Model>"))
+    assert.is_true(contains(xmp, "<exifEX:LensModel>RF24-105mm F4 L IS USM</exifEX:LensModel>"))
+    assert.is_true(contains(xmp, "<exif:ISOSpeedRatings>\n    <rdf:Seq>\n     <rdf:li>200</rdf:li>"))
+    assert.is_true(contains(xmp, "<exif:ExposureTime>1/60</exif:ExposureTime>"))
+    assert.is_true(contains(xmp, "<exif:FNumber>2.8</exif:FNumber>"))
+    assert.is_true(contains(xmp, "<exif:FocalLength>132</exif:FocalLength>"))
+  end)
+
+  it("writes long and uneven exposure times as seconds", function()
+    assert.is_true(
+      contains(Sidecar.build(newPhoto({ shutterSpeed = 2.5 }), {}), "<exif:ExposureTime>2.5</exif:ExposureTime>")
+    )
+    assert.is_true(
+      contains(Sidecar.build(newPhoto({ shutterSpeed = 0.4 }), {}), "<exif:ExposureTime>0.4</exif:ExposureTime>")
+    )
+  end)
+
+  it("leaves out camera info for the other all options", function()
+    for _, option in ipairs({ "allExceptCameraInfo", "allExceptCameraAndCameraRawInfo" }) do
+      local xmp = Sidecar.build(fullPhoto(), { LR_embeddedMetadataOption = option })
+
+      assert.is_true(contains(xmp, "xmp:Rating"))
+      assert.is_false(contains(xmp, "<tiff:"))
+      assert.is_false(contains(xmp, "<exifEX:"))
+      assert.is_false(contains(xmp, "ISOSpeedRatings"))
+      assert.is_false(contains(xmp, "ExposureTime"))
+      assert.is_false(contains(xmp, "FNumber"))
+      assert.is_false(contains(xmp, "FocalLength"))
+    end
   end)
 
   it("writes flat keywords only when chosen", function()
@@ -282,14 +320,23 @@ describe("Sidecar", function()
     assert.is_nil(Sidecar.build(fullPhoto(), { LR_embeddedMetadataOption = "copyrightAndContactOnly" }))
   end)
 
-  it("includes everything for the other all options", function()
-    local xmp = Sidecar.build(fullPhoto(), { LR_embeddedMetadataOption = "allExceptCameraAndCameraRawInfo" })
-    assert.is_true(contains(xmp, "xmp:Rating"))
+  it("keeps the offset of the capture time", function()
+    local xmp =
+      Sidecar.build(newPhoto({ dateTimeOriginal = 0, dateTimeOriginalISO8601 = "2025-05-17T12:55:35+02:00" }), {})
+    assert.is_true(contains(xmp, "<exif:DateTimeOriginal>2025-05-17T12:55:35+02:00</exif:DateTimeOriginal>"))
+  end)
+
+  it("falls back to the capture time in local time", function()
+    -- Lightroom's numeric times are in the computer's time zone.
+    local expected = os.date("%Y-%m-%dT%H:%M:%S", 90000 + 978307200)
+    local xmp = Sidecar.build(newPhoto({ dateTimeOriginal = 90000 }), {})
+    assert.is_true(contains(xmp, "<exif:DateTimeOriginal>" .. expected .. "</exif:DateTimeOriginal>"))
   end)
 
   it("falls back to the digitized date", function()
+    local expected = os.date("%Y-%m-%dT%H:%M:%S", 978307200)
     local xmp = Sidecar.build(newPhoto({ dateTimeDigitized = 0 }), {})
-    assert.is_true(contains(xmp, "<exif:DateTimeOriginal>2001-01-01T00:00:00Z</exif:DateTimeOriginal>"))
+    assert.is_true(contains(xmp, "<exif:DateTimeOriginal>" .. expected .. "</exif:DateTimeOriginal>"))
   end)
 
   it("returns nothing when there is no metadata", function()

@@ -369,13 +369,25 @@ describe("Provider against a real server", function()
       local france = catalog.newKeyword("France", places)
       local photo = catalog.newPhoto(1, {
         isVideo = true,
-        -- 2001-01-02T01:00:00Z
-        dateTimeOriginal = 90000,
+        -- 2025-05-17T11:55:35Z, Lightroom's value for 12:55:35 on a computer in
+        -- British Summer Time.
+        dateTimeOriginal = 769175735,
+        dateTimeOriginalISO8601 = "2025-05-17T12:55:35",
         lastEditTime = 90000,
         rating = 4,
         gps = { latitude = 48.8584, longitude = -2.2945 },
         keywords = { catalog.newKeyword("Paris", france) },
-        formatted = { caption = "A tall tower", keywordTagsForExport = "Paris, France, Places" },
+        isoSpeedRating = 200,
+        shutterSpeed = 1 / 60,
+        aperture = 2.8,
+        focalLength = 132,
+        formatted = {
+          caption = "A tall tower",
+          keywordTagsForExport = "Paris, France, Places",
+          cameraMake = "Canon",
+          cameraModel = "Canon EOS R5",
+          lens = "RF24-105mm F4 L IS USM",
+        },
       })
       local published = catalog.newPublishedPhoto(photo)
       local collection = catalog.newCollection(1, "Videos", nil, { published })
@@ -404,9 +416,20 @@ describe("Provider against a real server", function()
       assert.are.equal("VIDEO", asset.type)
       assert.are.equal(4, asset.exifInfo.rating)
       assert.are.equal("A tall tower", asset.exifInfo.description)
-      assert.are.equal("2001-01-02T01:00:00+00:00", asset.exifInfo.dateTimeOriginal)
+      -- Without an offset the gallery takes the capture time to be in the
+      -- location's time zone, keeping Lightroom's wall-clock time.
+      assert.are.equal("2025-05-17T10:55:35+00:00", asset.exifInfo.dateTimeOriginal)
+      assert.are.equal("2025-05-17T12:55:35.000Z", asset.localDateTime)
+      assert.are.equal("Europe/Paris", asset.exifInfo.timeZone)
       assert.are.equal(48.8584, asset.exifInfo.latitude)
       assert.are.equal(-2.2945, asset.exifInfo.longitude)
+      assert.are.equal("Canon", asset.exifInfo.make)
+      assert.are.equal("Canon EOS R5", asset.exifInfo.model)
+      assert.are.equal("RF24-105mm F4 L IS USM", asset.exifInfo.lensModel)
+      assert.are.equal(200, asset.exifInfo.iso)
+      assert.are.equal("1/60", asset.exifInfo.exposureTime)
+      assert.are.equal(2.8, asset.exifInfo.fNumber)
+      assert.are.equal(132, asset.exifInfo.focalLength)
 
       local tags = {}
       for _, tag in ipairs(asset.tags or {}) do

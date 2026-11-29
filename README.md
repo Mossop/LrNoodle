@@ -106,6 +106,8 @@ holding their metadata. It follows the Metadata section of the publish settings:
 
 - Capture date, title, caption and rating.
 - GPS location, unless "Remove Location Info" is checked or the location is marked private.
+- Camera make and model, lens, ISO, exposure time, aperture and focal length, unless the metadata setting
+  is "All Except Camera Info" or "All Except Camera & Camera Raw Info".
 - Keywords, following each keyword's "Include on Export" and "Export Containing Keywords" settings and the
   choice of flat or hierarchical keywords. With "Remove Person Info" checked, person keywords and their
   parents are left out. They are also left out, and the replacement tag added, when "Leave people out of

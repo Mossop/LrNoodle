@@ -419,7 +419,12 @@ describe("Provider", function()
       end)
 
       it("uploads videos with a sidecar of their metadata", function()
-        local rendition = newVideo({ dateTimeOriginal = 0, rating = 3, formatted = { caption = "Waves" } })
+        local rendition = newVideo({
+          dateTimeOriginal = 0,
+          dateTimeOriginalISO8601 = "2001-01-01T00:00:00",
+          rating = 3,
+          formatted = { caption = "Waves" },
+        })
         local exportContext = contextFor(rendition, { LR_embeddedMetadataOption = "all" })
 
         albumExists()
@@ -433,7 +438,7 @@ describe("Provider", function()
         assert.is_truthy(string.find(sidecar.content, "<xmp:Rating>3</xmp:Rating>", 1, true))
         assert.is_truthy(string.find(sidecar.content, "Waves", 1, true))
         assert.is_truthy(
-          string.find(sidecar.content, "<exif:DateTimeOriginal>2001-01-01T00:00:00Z</exif:DateTimeOriginal>", 1, true)
+          string.find(sidecar.content, "<exif:DateTimeOriginal>2001-01-01T00:00:00</exif:DateTimeOriginal>", 1, true)
         )
         assert.are.equal("asset", rendition.recordedId)
 

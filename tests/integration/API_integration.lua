@@ -307,7 +307,9 @@ describe("API against a real server", function()
       local lightroom = {
         description = "From Lightroom",
         rating = 4,
-        dateTimeOriginal = "2001-01-02T01:00:00+00:00",
+        -- The gallery takes the capture time to be in the location's time zone,
+        -- one hour ahead of UTC in France in January.
+        dateTimeOriginal = "2001-01-02T00:00:00+00:00",
         latitude = 48.8584,
         longitude = -2.2945,
         tags = { "Paris" },
@@ -315,6 +317,7 @@ describe("API against a real server", function()
       local new = lightroomAsset({
         -- 2001-01-02T01:00:00Z
         dateTimeOriginal = 90000,
+        dateTimeOriginalISO8601 = "2001-01-02T01:00:00",
         rating = 4,
         gps = { latitude = 48.8584, longitude = -2.2945 },
         keywords = { catalog.newKeyword("Paris") },
@@ -335,7 +338,8 @@ describe("API against a real server", function()
         dateTimeOriginal = "2001-01-02T01:00:00+00:00",
         tags = {},
       }
-      local new = lightroomAsset({ dateTimeOriginal = 90000 }, lightroom)
+      local new =
+        lightroomAsset({ dateTimeOriginal = 90000, dateTimeOriginalISO8601 = "2001-01-02T01:00:00" }, lightroom)
 
       assert.is_true(ok(api:copyFromAsset(ok(api:getAsset(old)), new)))
 
@@ -346,7 +350,8 @@ describe("API against a real server", function()
       local old, album = galleryAsset()
       ok(api:deleteAssets({ old }))
       local lightroom = { description = "", dateTimeOriginal = "2001-01-02T01:00:00+00:00", tags = {} }
-      local new = lightroomAsset({ dateTimeOriginal = 90000 }, lightroom)
+      local new =
+        lightroomAsset({ dateTimeOriginal = 90000, dateTimeOriginalISO8601 = "2001-01-02T01:00:00" }, lightroom)
 
       assert.is_true(ok(api:copyFromAsset(ok(api:getAsset(old)), new)))
 

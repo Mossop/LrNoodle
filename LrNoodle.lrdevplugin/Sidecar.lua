@@ -4,6 +4,8 @@
 -- sidecar too, holding just their tags without the people's names, since the
 -- gallery prefers a sidecar's tags to the embedded keywords.
 
+local LrDate = import("LrDate")
+
 local Utils = require("Utils")
 
 local logger = require("Logging")("Sidecar")
@@ -103,6 +105,8 @@ local function wrap(properties)
     '    xmlns:dc="http://purl.org/dc/elements/1.1/"',
     '    xmlns:xmp="http://ns.adobe.com/xap/1.0/"',
     '    xmlns:exif="http://ns.adobe.com/exif/1.0/"',
+    '    xmlns:exifEX="http://cipa.jp/exif/1.0/"',
+    '    xmlns:tiff="http://ns.adobe.com/tiff/1.0/"',
     '    xmlns:lr="http://ns.adobe.com/lightroom/1.0/"',
     '    xmlns:digiKam="http://www.digikam.org/ns/1.0/">',
     table.concat(properties, "\n"),
@@ -228,6 +232,83 @@ local function includesMetadata(settings)
   return string.match(settings.LR_embeddedMetadataOption or "all", "^all") ~= nil
 end
 
+--- Whether the publish settings export camera info. The other "all" options
+--- leave it out.
+---@param settings MetadataSettings
+---@return boolean
+local function includesCameraInfo(settings)
+  return (settings.LR_embeddedMetadataOption or "all") == "all"
+end
+
+---@param value number
+---@return string
+local function formatNumber(value)
+  return string.format("%g", value)
+end
+
+--- Formats an exposure time the way cameras record it, e.g. "1/60" for
+--- 0.016666 seconds.
+---@param seconds number
+---@return string
+local function formatExposureTime(seconds)
+  if seconds < 1 then
+    local denominator = math.floor(1 / seconds + 0.5)
+    if math.abs(denominator * seconds - 1) < 0.01 then
+      return "1/" .. denominator
+    end
+  end
+  return formatNumber(seconds)
+end
+
+---@param value any
+---@return number?
+local function positiveNumber(value)
+  if type(value) == "number" and value > 0 then
+    return value
+  end
+  return nil
+end
+
+--- Adds the camera, lens and exposure settings to the properties.
+---@param photo LrPhoto
+---@param properties string[]
+local function addCameraInfo(photo, properties)
+  local make = nonEmpty(photo:getFormattedMetadata("cameraMake"))
+  if make then
+    table.insert(properties, simple("tiff:Make", make))
+  end
+
+  local model = nonEmpty(photo:getFormattedMetadata("cameraModel"))
+  if model then
+    table.insert(properties, simple("tiff:Model", model))
+  end
+
+  local lens = nonEmpty(photo:getFormattedMetadata("lens"))
+  if lens then
+    table.insert(properties, simple("exifEX:LensModel", lens))
+  end
+
+  local iso = positiveNumber(photo:getRawMetadata("isoSpeedRating"))
+  if iso then
+    table.insert(properties, array("exif:ISOSpeedRatings", "rdf:Seq", { formatNumber(iso) }))
+  end
+
+  local shutterSpeed = positiveNumber(photo:getRawMetadata("shutterSpeed"))
+  if shutterSpeed then
+    table.insert(properties, simple("exif:ExposureTime", formatExposureTime(shutterSpeed)))
+  end
+
+  local aperture = positiveNumber(photo:getRawMetadata("aperture"))
+  if aperture then
+    table.insert(properties, simple("exif:FNumber", formatNumber(aperture)))
+  end
+
+  local focalLength = positiveNumber(photo:getRawMetadata("focalLength"))
+  if focalLength then
+    table.insert(properties, simple("exif:FocalLength", formatNumber(focalLength)))
+  end
+end
+
 --- Whether the publish settings export people, so person keywords would
 --- become tags unless they are replaced.
 ---@param settings MetadataSettings
@@ -275,6 +356,31 @@ local function galleryPath(path)
   return table.concat(names, "/")
 end
 
+--- The capture time as Lightroom shows it. Lightroom's ISO 8601 string is the
+--- wall-clock time, with an offset only if Lightroom knows one, so the gallery
+--- shows the same time. The numeric times are that wall-clock time taken as
+--- being in the computer's time zone, so formatting one in local time without
+--- an offset gives the same wall-clock time.
+---@param photo LrPhoto
+---@return string?
+local function captureTime(photo)
+  local iso = nonEmpty(photo:getRawMetadata("dateTimeOriginalISO8601"))
+  if iso then
+    logger:debug("Using the ISO 8601 capture time", iso)
+    return iso
+  end
+
+  local time = photo:getRawMetadata("dateTimeOriginal") or photo:getRawMetadata("dateTimeDigitized")
+  if not time then
+    logger:debug("The video has no capture time")
+    return nil
+  end
+
+  local formatted = os.date("%Y-%m-%dT%H:%M:%S", math.floor(LrDate.timeToPosixDate(time))) --[[@as string]]
+  logger:debug("Using the local capture time", formatted, "from", time)
+  return formatted
+end
+
 --- Builds an XMP sidecar for a video containing the metadata the publish
 --- settings allow. Returns nil if there is no metadata to include.
 ---@param photo LrPhoto
@@ -289,9 +395,9 @@ function Sidecar.build(photo, settings)
   ---@type string[]
   local properties = {}
 
-  local captured = photo:getRawMetadata("dateTimeOriginal") or photo:getRawMetadata("dateTimeDigitized")
+  local captured = captureTime(photo)
   if captured then
-    table.insert(properties, simple("exif:DateTimeOriginal", Utils.formatTimestamp(captured)))
+    table.insert(properties, simple("exif:DateTimeOriginal", captured))
   end
 
   local title = nonEmpty(photo:getFormattedMetadata("title"))
@@ -315,6 +421,12 @@ function Sidecar.build(photo, settings)
       table.insert(properties, simple("exif:GPSLatitude", formatCoordinate(gps.latitude, "N", "S")))
       table.insert(properties, simple("exif:GPSLongitude", formatCoordinate(gps.longitude, "E", "W")))
     end
+  end
+
+  if includesCameraInfo(settings) then
+    addCameraInfo(photo, properties)
+  else
+    logger:debug("Metadata option", settings.LR_embeddedMetadataOption, "excludes camera info")
   end
 
   local replacePeople = Sidecar.includesPeople(settings)
