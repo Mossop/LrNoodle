@@ -236,11 +236,17 @@ function M.reset()
     writeActions = {},
     -- The plugin's publish services.
     publishServices = {},
+    -- The selected photos, or the photos in the filmstrip if none are selected.
+    targetPhotos = {},
   }
 
   function M.catalog:getPublishServices(pluginId)
     assert(pluginId == _PLUGIN.id, "Expected the plugin's own publish services")
     return self.publishServices
+  end
+
+  function M.catalog:getTargetPhotos()
+    return self.targetPhotos
   end
 
   function M.catalog:withWriteAccessDo(action, func)

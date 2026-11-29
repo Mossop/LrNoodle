@@ -80,6 +80,28 @@ describe("API against a real server", function()
     end)
   end)
 
+  describe("identifying the gallery", function()
+    it("reads the repository the server was built from", function()
+      assert.are.equal(server.isNoodle, ok(api:isNoodle()))
+    end)
+
+    it("checks for shared spaces when the API key can't read the server's details", function()
+      local permissions = {}
+      for _, permission in ipairs(server.permissions) do
+        if permission ~= "server.about" then
+          table.insert(permissions, permission)
+        end
+      end
+      local key = ok(setup:request("POST", "/api-keys", { name = "without about", permissions = permissions }))
+      local limited = API.new({ url = server.url, apiKey = key.secret })
+
+      fails("badApiKey", limited:request("GET", "/server/about"))
+      assert.are.equal(server.isNoodle, ok(limited:isNoodle()))
+      -- The key can't read shared spaces either, which Noodle Gallery reports.
+      assert.are.equal(server.isNoodle and "badApiKey" or "notFound", Utils.error(limited:request("GET", "/shared-spaces")).code)
+    end)
+  end)
+
   describe("uploads", function()
     it("creates an asset with the given dates", function()
       local id = upload()

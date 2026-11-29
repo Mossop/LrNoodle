@@ -534,4 +534,85 @@ describe("API", function()
       assert.are.equal(1, #lr.http.requests)
     end)
   end)
+
+  describe("isNoodle", function()
+    it("knows the gallery from the repository it was built from, asking only once", function()
+      local api = newApi()
+      lr.respondJson(200, { repository = "open-noodle/gallery" })
+
+      assert.is_true(api:isNoodle())
+      assert.is_true(api:isNoodle())
+      assert.are.equal(1, #lr.http.requests)
+      assert.are.equal("https://gallery.example.com/api/server/about", request(1).url)
+
+      lr.respondJson(200, { repository = "immich-app/immich" })
+      assert.is_false(newApi():isNoodle())
+    end)
+
+    it("checks for shared spaces for an unknown repository", function()
+      lr.respondJson(200, { repository = "someone/fork" })
+      lr.respondJson(200, {})
+      assert.is_true(newApi():isNoodle())
+      assert.are.equal("GET", request(2).method)
+      assert.are.equal("https://gallery.example.com/api/shared-spaces", request(2).url)
+
+      lr.respondJson(200, {})
+      lr.respond({ status = 404 })
+      assert.is_false(newApi():isNoodle())
+    end)
+
+    it("checks for shared spaces when the API key can't read the server's details", function()
+      lr.respond({ status = 403 })
+      lr.respond({ status = 404 })
+      assert.is_false(newApi():isNoodle())
+
+      -- Noodle Gallery rejects a key that may not read shared spaces.
+      lr.respond({ status = 403 })
+      lr.respond({ status = 403 })
+      assert.is_true(newApi():isNoodle())
+    end)
+
+    it("returns other errors", function()
+      lr.respond({ status = 500 })
+      assert.are.equal("serverError", Utils.error(newApi():isNoodle()).code)
+
+      lr.respondJson(200, {})
+      lr.respond({ status = 500 })
+      assert.are.equal("serverError", Utils.error(newApi():isNoodle()).code)
+    end)
+  end)
+
+  describe("metadata", function()
+    it("updates an asset, sending null to clear a field", function()
+      lr.respondJson(200, { id = "a" })
+
+      local result = newApi():updateAsset("a", { description = "", rating = json.null, latitude = 1.5 })
+
+      assert.are.same({ id = "a" }, result)
+      assert.are.equal("PUT", request(1).method)
+      assert.are.equal("https://gallery.example.com/api/assets/a", request(1).url)
+      assert.matches('"rating":null', request(1).body)
+      assert.are.same({ description = "", latitude = 1.5 }, body(1))
+    end)
+
+    it("calls the tag endpoints", function()
+      local api = newApi()
+
+      lr.respondJson(200, { { id = "t1", value = "Places/Paris" } })
+      local tags = api:upsertTags({ "Places/Paris" })
+      lr.respondJson(200, { count = 1 })
+      api:tagAssets({ "t1" }, { "a" })
+      lr.respondJson(200, { { id = "a", success = true } })
+      api:untagAssets("t1", { "a" })
+
+      assert.are.same({ { id = "t1", value = "Places/Paris" } }, tags)
+
+      assert.are.equal("PUT https://gallery.example.com/api/tags", request(1).method .. " " .. request(1).url)
+      assert.are.same({ tags = { "Places/Paris" } }, body(1))
+      assert.are.equal("PUT https://gallery.example.com/api/tags/assets", request(2).method .. " " .. request(2).url)
+      assert.are.same({ tagIds = { "t1" }, assetIds = { "a" } }, body(2))
+      assert.are.equal("DELETE https://gallery.example.com/api/tags/t1/assets", request(3).method .. " " .. request(3).url)
+      assert.are.same({ ids = { "a" } }, body(3))
+    end)
+  end)
 end)

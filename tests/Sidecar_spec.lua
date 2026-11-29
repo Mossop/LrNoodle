@@ -301,6 +301,84 @@ describe("Sidecar", function()
     end)
   end)
 
+  describe("galleryMetadata", function()
+    local hierarchical = { LR_metadata_keywordOptions = "lightroomHierarchical" }
+
+    it("gives the metadata the gallery takes from an upload", function()
+      assert.are.same({
+        description = 'A "tall" <tower>',
+        rating = 4,
+        captured = "2001-01-02T03:00:00",
+        latitude = 48.8584,
+        longitude = -2.2945,
+        tags = { "Places/France/Paris", "Paris", "France", "Places" },
+      }, Sidecar.galleryMetadata(fullPhoto(), hierarchical, true))
+    end)
+
+    it("leaves out the flat keywords when there are hierarchical ones for Immich", function()
+      assert.are.same({ "Places/France/Paris" }, Sidecar.galleryMetadata(fullPhoto(), hierarchical, false).tags)
+      assert.are.same({ "Paris", "France", "Places" }, Sidecar.galleryMetadata(fullPhoto(), {}, false).tags)
+    end)
+
+    it("has no values for what the photo doesn't have", function()
+      assert.are.same(
+        { description = "", tags = {} },
+        Sidecar.galleryMetadata(newPhoto({ rating = 0 }, { caption = "", keywordTagsForExport = "" }), {}, true)
+      )
+    end)
+
+    it("leaves out the location when asked or when it is private", function()
+      local metadata = Sidecar.galleryMetadata(fullPhoto(), { LR_removeLocationMetadata = true }, true)
+      assert.is_nil(metadata.latitude)
+      assert.is_nil(metadata.longitude)
+
+      local photo = fullPhoto()
+      photo.raw.locationIsPrivate = true
+      assert.is_nil(Sidecar.galleryMetadata(photo, {}, true).latitude)
+    end)
+
+    it("clears everything but the capture time for the copyright options", function()
+      assert.are.same(
+        { description = "", tags = {} },
+        Sidecar.galleryMetadata(fullPhoto(), { LR_embeddedMetadataOption = "copyrightOnly" }, true)
+      )
+    end)
+
+    it("leaves out people when asked", function()
+      local settings = { LR_removeFaceMetadata = true, replacePeopleTags = true }
+      assert.are.same({ "bike" }, Sidecar.galleryMetadata(photoWithPerson(), settings, true).tags)
+    end)
+
+    it("replaces people in the tags of photos", function()
+      local settings = { replacePeopleTags = true, peopleReplacementTag = "Has people" }
+      assert.are.same({ "bike", "Has people" }, Sidecar.galleryMetadata(photoWithPerson(), settings, true).tags)
+    end)
+
+    it("uses every tag for a photo with people replaced for Immich, as from a TagsList", function()
+      local settings =
+        { LR_metadata_keywordOptions = "lightroomHierarchical", replacePeopleTags = true, peopleReplacementTag = "Has people" }
+      assert.are.same({ "bike", "Has people" }, Sidecar.galleryMetadata(photoWithPerson(), settings, false).tags)
+    end)
+
+    it("replaces people in the tags of videos only when asked", function()
+      local settings = { replacePeopleTags = true, peopleReplacementTag = "Has people" }
+      local video = photoWithPerson()
+      video.raw.isVideo = true
+
+      assert.are.same(
+        { "Alice Smith", "Ali", "People", "bike" },
+        Sidecar.galleryMetadata(video, settings, true).tags
+      )
+
+      settings.replacePeopleInVideos = true
+      assert.are.same({ "bike", "Has people" }, Sidecar.galleryMetadata(video, settings, true).tags)
+
+      -- Immich ignores the flat keywords, which hold the replacement tag.
+      settings.LR_metadata_keywordOptions = "lightroomHierarchical"
+      assert.are.same({ "bike" }, Sidecar.galleryMetadata(video, settings, false).tags)
+    end)
+  end)
+
   it("knows whether the settings include people", function()
     assert.is_true(Sidecar.includesPeople({}))
     assert.is_true(Sidecar.includesPeople({ LR_embeddedMetadataOption = "allExceptCameraInfo" }))

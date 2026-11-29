@@ -14,6 +14,10 @@ return {
       title = LOC("$$$/LrNoodle/VerifyMenu=Verify Remote Status"),
       file = "VerifyRemote.lua",
     },
+    {
+      title = LOC("$$$/LrNoodle/MetadataMenu=Update Metadata in Gallery"),
+      file = "UpdateMetadata.lua",
+    },
   },
 
   LrExportServiceProvider = {

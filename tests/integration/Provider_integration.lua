@@ -868,4 +868,208 @@ describe("Provider against a real server", function()
       assert.same({ collection.remoteId }, albumsFor(published.remoteId))
     end)
   end)
+
+  describe("updating metadata", function()
+    ---@return MetadataResult
+    local function updateMetadata(service, photos)
+      local outcome
+      ProgressScope.new("Update", 1, function(scope)
+        outcome = { pcall(Provider.updateMetadata, service, photos, scope) }
+      end)
+      assert(outcome[1], "Updating metadata failed: " .. tostring(outcome[2]))
+      return outcome[2]
+    end
+
+    -- Waits for the server to finish writing and reading back the metadata,
+    -- then returns the asset.
+    local function assetAfterJobs(id)
+      server.waitForJobs(setup)
+      return ok(api:getAsset(id))
+    end
+
+    ---@param asset Asset
+    ---@return string[]
+    local function tagValues(asset)
+      local tags = {}
+      for _, tag in ipairs(asset.tags or {}) do
+        table.insert(tags, tag.value)
+      end
+      return sorted(tags)
+    end
+
+    -- Publishes a photo from a fixture and returns its published photo once
+    -- the server has read the file's metadata.
+    local function publishOne(photo, fixture)
+      local published = catalog.newPublishedPhoto(photo)
+      local collection = catalog.newCollection(1, "Holiday", nil, { published })
+      local service = catalog.newService({ collection }, publishSettings())
+      publish(service, collection, { files = { [1] = server.photo(fixture) } })
+      server.waitForJobs(setup)
+      return published, service
+    end
+
+    it("replaces the gallery's metadata with Lightroom's", function()
+      local places = catalog.newKeyword("Places")
+      local photo = catalog.newPhoto(1, { dateTimeOriginal = 0, lastEditTime = 90000 })
+      local published, service = publishOne(photo)
+      local id = published.remoteId
+
+      local gallery = ok(setup:upsertTags({ "Added in the gallery" }))
+      ok(setup:tagAssets({ gallery[1].id }, { id }))
+      ok(setup:updateAsset(id, { description = "Gallery description", rating = 1 }))
+      server.waitForJobs(setup)
+
+      photo.metadata = {
+        dateTimeOriginal = 0,
+        dateTimeOriginalISO8601 = "2024-03-01T10:15:00",
+        lastEditTime = 90000,
+        rating = 4,
+        keywords = { catalog.newKeyword("Paris", catalog.newKeyword("France", places)) },
+        formatted = { caption = "A tall tower", keywordTagsForExport = "Paris, France, Places" },
+      }
+      service.settings.LR_metadata_keywordOptions = "lightroomHierarchical"
+      catalog.editPhoto(service, photo)
+
+      assert.same({ updated = 1, missing = 0, republish = 0 }, updateMetadata(service, { photo }))
+
+      local asset = assetAfterJobs(id)
+      assert.are.equal("A tall tower", asset.exifInfo.description)
+      assert.are.equal(4, asset.exifInfo.rating)
+      assert.are.equal("2024-03-01T10:15:00.000Z", asset.localDateTime)
+      if server.isNoodle then
+        assert.same(sorted({ "France", "Paris", "Places", "Places/France/Paris" }), tagValues(asset))
+      else
+        -- Immich ignores Keywords when there is a HierarchicalSubject.
+        assert.same({ "Places/France/Paris" }, tagValues(asset))
+      end
+      -- The photo may have changed in other ways too.
+      assert.is_true(published.edited)
+    end)
+
+    it("gives the same tags as uploading", function()
+      local places = catalog.newKeyword("Places")
+      local photo = catalog.newPhoto(1, {
+        isVideo = true,
+        dateTimeOriginal = 0,
+        lastEditTime = 90000,
+        keywords = { catalog.newKeyword("Paris", catalog.newKeyword("France", places)) },
+        formatted = { keywordTagsForExport = "Paris, France, Places" },
+      })
+      local published = catalog.newPublishedPhoto(photo)
+      local collection = catalog.newCollection(1, "Videos", nil, { published })
+      local service =
+        catalog.newService({ collection }, publishSettings({ LR_metadata_keywordOptions = "lightroomHierarchical" }))
+      publish(service, collection, { files = { [1] = server.video() }, settings = service.settings })
+
+      local id = published.remoteId
+      local uploaded = tagValues(server.waitFor("the tags of " .. id, function()
+        local asset = ok(api:getAsset(id))
+        if asset.tags and #asset.tags > 0 then
+          return asset
+        end
+      end))
+      server.waitForJobs(setup)
+
+      -- Replace the tags so the update has to set them all.
+      -- Each edit's background jobs can overwrite a later edit, so each one
+      -- must finish first.
+      for _, tag in ipairs(ok(api:getAsset(id)).tags) do
+        ok(setup:untagAssets(tag.id, { id }))
+        server.waitForJobs(setup)
+      end
+      assert.same({}, tagValues(assetAfterJobs(id)))
+
+      updateMetadata(service, { photo })
+
+      assert.same(uploaded, tagValues(assetAfterJobs(id)))
+    end)
+
+    it("sets the location but leaves the capture time of a photo with a location", function()
+      local photo = catalog.newPhoto(1, { dateTimeOriginal = 0, lastEditTime = 90000 })
+      local published, service = publishOne(photo)
+      local id = published.remoteId
+      local before = ok(api:getAsset(id)).localDateTime
+
+      photo.metadata = {
+        dateTimeOriginal = 0,
+        dateTimeOriginalISO8601 = "2024-03-01T10:15:00",
+        lastEditTime = 90000,
+        gps = { latitude = 48.8584, longitude = 2.2945 },
+      }
+
+      -- Moving the photo changes the time Noodle Gallery shows, though not
+      -- Immich, and Lightroom's time can't be sent.
+      assert.same({ updated = 1, missing = 0, republish = 1 }, updateMetadata(service, { photo }))
+      assert.is_true(published.edited)
+      local asset = assetAfterJobs(id)
+      assert.are.equal(48.8584, asset.exifInfo.latitude)
+      assert.are.equal(2.2945, asset.exifInfo.longitude)
+      if server.isNoodle then
+        assert.are_not.equal(before, asset.localDateTime)
+      else
+        assert.are.equal(before, asset.localDateTime)
+      end
+      assert.are_not.equal("2024-03-01T10:15:00.000Z", asset.localDateTime)
+
+      -- Nothing to republish once the gallery shows Lightroom's time.
+      published.edited = false
+      photo.metadata.dateTimeOriginalISO8601 = string.sub(asset.localDateTime, 1, 19)
+      assert.same({ updated = 1, missing = 0, republish = 0 }, updateMetadata(service, { photo }))
+      assert.is_false(published.edited)
+
+      -- A different time can't be sent.
+      photo.metadata.dateTimeOriginalISO8601 = "2024-03-01T10:15:00"
+      assert.same({ updated = 1, missing = 0, republish = 1 }, updateMetadata(service, { photo }))
+      assert.is_true(published.edited)
+      assert.are.equal(asset.localDateTime, assetAfterJobs(id).localDateTime)
+    end)
+
+    it("clears metadata Lightroom doesn't have", function()
+      -- The people fixture has embedded keywords.
+      local photo = catalog.newPhoto(1, { dateTimeOriginal = 0, lastEditTime = 90000 })
+      local published, service = publishOne(photo, "people")
+      local id = published.remoteId
+      ok(setup:updateAsset(id, { description = "Gallery description", rating = 3 }))
+      server.waitForJobs(setup)
+      assert.is_true(#ok(api:getAsset(id)).tags > 0)
+
+      -- The gallery may restore the embedded keywords as tags, so the photo
+      -- is republished.
+      assert.same({ updated = 1, missing = 0, republish = 1 }, updateMetadata(service, { photo }))
+      assert.is_true(published.edited)
+
+      local asset = assetAfterJobs(id)
+      assert.are.equal("", asset.exifInfo.description or "")
+      assert.is_nil(asset.exifInfo.rating)
+    end)
+
+    it("marks a photo to be republished if the gallery has a location Lightroom doesn't", function()
+      local photo = catalog.newPhoto(1, { dateTimeOriginal = 0, lastEditTime = 90000 })
+      local published, service = publishOne(photo)
+      ok(setup:updateAsset(published.remoteId, { latitude = 51.5, longitude = -0.12 }))
+      server.waitForJobs(setup)
+
+      assert.same({ updated = 1, missing = 0, republish = 1 }, updateMetadata(service, { photo }))
+      assert.is_true(published.edited)
+    end)
+
+    it("only updates the photos given and skips missing assets", function()
+      local first = catalog.newPublishedPhoto(catalog.newPhoto(1, { dateTimeOriginal = 0, lastEditTime = 90000 }))
+      local second = catalog.newPublishedPhoto(catalog.newPhoto(2, { dateTimeOriginal = 0, lastEditTime = 90000 }))
+      local third = catalog.newPublishedPhoto(catalog.newPhoto(3, { dateTimeOriginal = 0, lastEditTime = 90000 }))
+      local collection = catalog.newCollection(1, "Holiday", nil, { first, second, third })
+      local service = catalog.newService({ collection }, publishSettings())
+      publish(service, collection)
+      server.waitForJobs(setup)
+
+      ok(setup:deleteAssets({ second.remoteId }, true))
+      server.waitUntilDeleted(api, second.remoteId)
+      ok(setup:updateAsset(third.remoteId, { description = "Kept" }))
+
+      local result = updateMetadata(service, { first.photo, second.photo })
+
+      assert.same({ updated = 1, missing = 1, republish = 0 }, result)
+      assert.are.equal("Kept", assetAfterJobs(third.remoteId).exifInfo.description)
+    end)
+  end)
 end)

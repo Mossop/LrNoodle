@@ -25,10 +25,29 @@
 ---| "hidden"
 ---| "locked"
 
+---@class Tag
+---@field id string
+---@field value string The tag's full path, e.g. "Places/France/Paris".
+
+---@class AssetExifInfo
+---@field latitude number?
+---@field longitude number?
+
 ---@class Asset
 ---@field id string
 ---@field isTrashed boolean
 ---@field visibility AssetVisibility? Missing on servers too old to have it.
+---@field exifInfo AssetExifInfo?
+---@field tags Tag[]?
+---@field localDateTime string? The capture time as a wall-clock time, marked as UTC.
+
+--- The metadata `PUT /assets/{id}` sets. Fields left out are unchanged.
+---@class AssetMetadataUpdate
+---@field description string?
+---@field rating number | table | nil A rating from 1 to 5, or `json.null` to clear it.
+---@field dateTimeOriginal string?
+---@field latitude number?
+---@field longitude number?
 
 ---@class AssetDates
 ---@field created number Lightroom timestamp for when the photo was captured.

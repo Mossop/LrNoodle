@@ -26,6 +26,14 @@ local LrLocalization = import("LrLocalization")
 
 local json = { _version = "0.1.2" }
 
+-- Encodes as null. A table can't hold nil, so this is used for a field that
+-- must be sent as null.
+json.null = setmetatable({}, {
+  __tostring = function()
+    return "null"
+  end,
+})
+
 -------------------------------------------------------------------------------
 -- Encode
 -------------------------------------------------------------------------------
@@ -62,6 +70,10 @@ end
 ---@param stack any
 ---@return string
 local function encode_table(val, stack)
+  if val == json.null then
+    return "null"
+  end
+
   local res = {}
   stack = stack or {}
 

@@ -9,6 +9,7 @@ local LrColor = import("LrColor")
 local LrPathUtils = import("LrPathUtils")
 
 local API = require("API")
+local json = require("json")
 local Utils = require("Utils")
 local ProgressScope = require("ProgressScope")
 local Sidecar = require("Sidecar")
@@ -1467,6 +1468,265 @@ function Provider.verifyService(publishService, scope)
   end
 
   logger:info("Verified publish service", serviceId, "trashed", result.trashed, "republishing", result.republish)
+  return result
+end
+
+------------------------ Updating metadata
+
+--- What updating the metadata of a publish service's assets did.
+---@class MetadataResult
+---@field updated number Assets whose metadata was updated.
+---@field missing number Assets that no longer exist on the server.
+---@field republish number Photos newly marked to be republished since their location or capture time can't be
+---updated. Photos already waiting to be republished aren't counted.
+
+--- The wall-clock part of an ISO 8601 time, without fractions or offset.
+---@param value string?
+---@return string?
+local function wallClock(value)
+  return value and string.match(value, "^%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%d") or nil
+end
+
+--- Why the gallery can't be made to match a photo's location and capture time
+--- without republishing it, or nil if it can. The gallery can't remove a
+--- location. Given a capture time it takes it as an exact instant, and for an
+--- asset with a location shows it in the location's time zone, which the plugin
+--- doesn't know. So the capture time of a photo with a location can't be sent,
+--- and changing the location changes the time the gallery shows.
+---@param asset Asset
+---@param metadata GalleryMetadata
+---@return string?
+local function locationProblem(asset, metadata)
+  local exif = asset.exifInfo or {}
+
+  if not metadata.latitude or not metadata.longitude then
+    if exif.latitude and exif.longitude then
+      return "has a location in the gallery that can't be removed"
+    end
+    return nil
+  end
+
+  if not metadata.captured then
+    return nil
+  end
+
+  if wallClock(metadata.captured) ~= wallClock(asset.localDateTime) then
+    return "has a different capture time, " .. tostring(asset.localDateTime) .. ", which can't be updated"
+  end
+
+  if
+    not exif.latitude
+    or not exif.longitude
+    or math.abs(exif.latitude - metadata.latitude) > 1e-6
+    or math.abs(exif.longitude - metadata.longitude) > 1e-6
+  then
+    return "has a different location, which changes its capture time in the gallery"
+  end
+
+  return nil
+end
+
+--- Makes an asset's tags exactly the ones given, removing any others.
+---@param api API
+---@param asset Asset
+---@param tags string[]
+---@return true | Error
+local function setTags(api, asset, tags)
+  ---@type { [string]: boolean }
+  local wanted = {}
+  for _, tag in ipairs(tags) do
+    wanted[tag] = true
+  end
+
+  ---@type { [string]: boolean }
+  local current = {}
+  for _, tag in ipairs(asset.tags or {}) do
+    current[tag.value] = true
+    if not wanted[tag.value] then
+      logger:debug("Removing tag", tag.value, "from asset", asset.id)
+      local removed = api:untagAssets(tag.id, { asset.id })
+      if Utils.isError(removed) then
+        return Utils.error(removed)
+      end
+    end
+  end
+
+  ---@type string[]
+  local missing = {}
+  for _, tag in ipairs(tags) do
+    if not current[tag] then
+      table.insert(missing, tag)
+    end
+  end
+
+  if #missing == 0 then
+    return true
+  end
+
+  logger:debug("Adding tags", table.concat(missing, ", "), "to asset", asset.id)
+  local upserted = api:upsertTags(missing)
+  if Utils.isError(upserted) then
+    return Utils.error(upserted)
+  end
+
+  ---@type string[]
+  local tagIds = {}
+  for _, tag in
+    ipairs(Utils.result(upserted) --[[@as Tag[] ]])
+  do
+    table.insert(tagIds, tag.id)
+  end
+
+  return api:tagAssets(tagIds, { asset.id })
+end
+
+--- Sends Lightroom's current metadata for the given photos to the assets the
+--- service published them as, replacing what the gallery has. Only metadata
+--- that would come from an upload is changed. A photo whose location or
+--- capture time can't be updated (see locationProblem), or whose tags must
+--- all be removed, is marked to be republished. Edited photos are updated but stay edited since more than
+--- their metadata may have changed. Throws if anything fails, after applying
+--- the catalog changes made so far.
+---@param publishService LrPublishService
+---@param photos LrPhoto[]
+---@param scope ProgressScope Advanced by one when done.
+---@return MetadataResult
+function Provider.updateMetadata(publishService, photos, scope)
+  local settings = publishService:getPublishSettings() --[[@as PublishSettings]]
+  logger:info("Updating metadata for publish service", settings.serviceId, "for", settings.url)
+
+  local api = API.new(settings)
+  local contents = serviceContents(publishService, nil)
+
+  ---@type { [number]: boolean }
+  local targets = {}
+  for _, photo in ipairs(photos) do
+    targets[photo.localIdentifier] = true
+  end
+
+  ---@type string[]
+  local assetIds = {}
+  ---@type { [string]: LrPhoto }
+  local photoFor = {}
+  for id, list in pairs(contents.byAsset) do
+    for _, published in ipairs(list) do
+      local photo = published:getPhoto()
+      if targets[photo.localIdentifier] and not photoFor[id] then
+        photoFor[id] = photo
+        table.insert(assetIds, id)
+      end
+    end
+  end
+  table.sort(assetIds)
+
+  ---@type MetadataResult
+  local result = { updated = 0, missing = 0, republish = 0 }
+  ---@type PublishedPhotoUpdate[]
+  local updates = {}
+  ---@type { [number]: boolean }
+  local republished = {}
+
+  --- Marks the published photos using the asset as edited. Only photos that
+  --- weren't already waiting to be republished are counted.
+  ---@param id string
+  ---@param reason string
+  local function republish(id, reason)
+    for _, published in ipairs(contents.byAsset[id]) do
+      local photoId = published:getPhoto().localIdentifier
+      if published:getEditedFlag() then
+        logger:debug("Photo", photoId, "with asset", id, reason, "and is already edited")
+      else
+        logger:debug("Photo", photoId, "with asset", id, reason, "so marking it edited")
+        table.insert(updates, { published = published, edited = true })
+        if not republished[photoId] then
+          republished[photoId] = true
+          result.republish = result.republish + 1
+        end
+      end
+    end
+  end
+
+  local success, failure = LrFunctionContext.pcallWithContext("updateMetadata", function()
+    eachWithProgress(scope, assetIds, function(_, _, id)
+      local photo = photoFor[id]
+      local found = orThrow(api:findAsset(id)) --[[@as Asset | false]]
+      if not found then
+        logger:warn("Photo", photo.localIdentifier, "asset", id, "no longer exists so its metadata can't be updated")
+        result.missing = result.missing + 1
+        return
+      end
+
+      -- The galleries create tags from the keywords differently.
+      local noodle = orThrow(api:isNoodle()) --[[@as boolean]]
+      local metadata = Sidecar.galleryMetadata(photo, settings --[[@as MetadataSettings]], noodle)
+
+      -- Checked before updating since the update changes the location.
+      local problem = locationProblem(found, metadata)
+      -- Removing every tag leaves an empty TagsList in the sidecar, which the
+      -- gallery ignores, so reading the file back can restore its embedded
+      -- keywords as tags.
+      if not problem and #metadata.tags == 0 and #(found.tags or {}) > 0 then
+        problem = "has tags in the gallery that can't reliably be removed"
+      end
+
+      ---@type AssetMetadataUpdate
+      local update = {
+        description = metadata.description,
+        rating = metadata.rating or json.null,
+        latitude = metadata.latitude,
+        longitude = metadata.longitude,
+      }
+      -- Without a location the gallery shows the time as it is sent.
+      if not metadata.latitude then
+        update.dateTimeOriginal = metadata.captured
+      end
+
+      logger:debug(
+        "Photo",
+        photo.localIdentifier,
+        "updating asset",
+        id,
+        "description",
+        metadata.description,
+        "rating",
+        metadata.rating,
+        "captured",
+        metadata.captured,
+        "location",
+        metadata.latitude,
+        metadata.longitude,
+        "tags",
+        table.concat(metadata.tags, ", ")
+      )
+      -- Changing the tags doesn't write the sidecar but updating the asset
+      -- does, then reads it back, replacing the tags with the ones it finds.
+      -- So the tags are changed first, and the sidecar includes them.
+      orThrow(setTags(api, found, metadata.tags))
+      orThrow(api:updateAsset(id, update))
+      result.updated = result.updated + 1
+
+      if problem then
+        republish(id, problem)
+      end
+    end)
+  end)
+
+  applyUpdates(updates)
+
+  if not success then
+    error(failure, 0)
+  end
+
+  logger:info(
+    "Updated metadata for publish service",
+    settings.serviceId,
+    "updated",
+    result.updated,
+    "missing",
+    result.missing,
+    "republishing",
+    result.republish
+  )
   return result
 end
 

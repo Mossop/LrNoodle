@@ -356,6 +356,48 @@ local function galleryPath(path)
   return table.concat(names, "/")
 end
 
+--- The tags the gallery creates from the keywords Lightroom exports: the
+--- hierarchical paths, if exported, and the flat keywords, which hold the
+--- replacement tag. Immich ignores the flat keywords if there are hierarchical
+--- ones.
+---@param photo LrPhoto
+---@param settings MetadataSettings
+---@param excludePeople boolean
+---@param addReplacement boolean Whether to add the replacement tag if the photo has people.
+---@param flatWithHierarchical boolean Whether the flat keywords are used along with hierarchical ones.
+---@return string[]
+local function tagList(photo, settings, excludePeople, addReplacement, flatWithHierarchical)
+  ---@type string[]
+  local tags = {}
+  ---@type { [string]: boolean }
+  local seen = {}
+  ---@param tag string
+  local function add(tag)
+    if not seen[tag] then
+      seen[tag] = true
+      table.insert(tags, tag)
+    end
+  end
+
+  if settings.LR_metadata_keywordOptions == "lightroomHierarchical" then
+    for _, path in ipairs(hierarchicalKeywords(photo, excludePeople)) do
+      add(galleryPath(path))
+    end
+  end
+  if #tags > 0 and not flatWithHierarchical then
+    return tags
+  end
+
+  for _, keyword in ipairs(flatKeywords(photo, excludePeople)) do
+    add(keyword)
+  end
+  if addReplacement then
+    addReplacementTag(tags, photo, settings)
+  end
+
+  return tags
+end
+
 --- The capture time as Lightroom shows it. Lightroom's ISO 8601 string is the
 --- wall-clock time, with an offset only if Lightroom knows one, so the gallery
 --- shows the same time. The numeric times are that wall-clock time taken as
@@ -372,7 +414,7 @@ local function captureTime(photo)
 
   local time = photo:getRawMetadata("dateTimeOriginal") or photo:getRawMetadata("dateTimeDigitized")
   if not time then
-    logger:debug("The video has no capture time")
+    logger:debug("The photo has no capture time")
     return nil
   end
 
@@ -475,34 +517,70 @@ function Sidecar.buildTags(photo, settings)
     return nil
   end
 
-  ---@type string[]
-  local tags = {}
-  ---@type { [string]: boolean }
-  local seen = {}
-  ---@param tag string
-  local function add(tag)
-    if not seen[tag] then
-      seen[tag] = true
-      table.insert(tags, tag)
-    end
-  end
-
-  -- The gallery creates tags from both the hierarchical and flat keywords.
-  if settings.LR_metadata_keywordOptions == "lightroomHierarchical" then
-    for _, path in ipairs(hierarchicalKeywords(photo, true)) do
-      add(galleryPath(path))
-    end
-  end
-  for _, keyword in ipairs(flatKeywords(photo, true)) do
-    add(keyword)
-  end
-  addReplacementTag(tags, photo, settings)
-
+  -- Both galleries use every tag in a TagsList.
+  local tags = tagList(photo, settings, true, true, true)
   if #tags == 0 then
     return nil
   end
 
   return wrap({ array("digiKam:TagsList", "rdf:Seq", tags) })
+end
+
+--- The metadata the gallery should have for a photo once it is published with
+--- the settings.
+---@class GalleryMetadata
+---@field description string The caption, or empty if there is none.
+---@field rating number? Nil if the photo is unrated.
+---@field captured string? The capture time, nil to leave the gallery's as it is.
+---@field latitude number? Nil if there should be no location.
+---@field longitude number?
+---@field tags string[] The full path of each tag, e.g. "Places/France/Paris".
+
+--- The metadata the gallery takes from an upload of the photo, embedded or in
+--- a sidecar, as the publish settings filter it. Where the settings leave
+--- something out the gallery should have no value for it, except the capture
+--- time, which the gallery always has.
+---@param photo LrPhoto
+---@param settings MetadataSettings
+---@param flatWithHierarchical boolean Whether the gallery creates tags from the flat keywords along with
+---hierarchical ones, as Noodle Gallery does. Immich ignores them if there are hierarchical ones.
+---@return GalleryMetadata
+function Sidecar.galleryMetadata(photo, settings, flatWithHierarchical)
+  ---@type GalleryMetadata
+  local metadata = { description = "", tags = {} }
+
+  if not includesMetadata(settings) then
+    logger:debug("Metadata option", settings.LR_embeddedMetadataOption, "excludes the gallery metadata")
+    return metadata
+  end
+
+  metadata.description = nonEmpty(photo:getFormattedMetadata("caption")) or ""
+  metadata.captured = captureTime(photo)
+
+  local rating = photo:getRawMetadata("rating")
+  if type(rating) == "number" and rating > 0 then
+    metadata.rating = rating
+  end
+
+  if not settings.LR_removeLocationMetadata and not photo:getRawMetadata("locationIsPrivate") then
+    local gps = photo:getRawMetadata("gps")
+    if gps and gps.latitude and gps.longitude then
+      metadata.latitude = gps.latitude
+      metadata.longitude = gps.longitude
+    end
+  end
+
+  local isVideo = photo:getRawMetadata("isVideo")
+  local replacePeople = Sidecar.includesPeople(settings)
+    and settings.replacePeopleTags == true
+    and (settings.replacePeopleInVideos == true or not isVideo)
+  local excludePeople = settings.LR_removeFaceMetadata == true or replacePeople
+  -- A photo with people to replace is uploaded with a TagsList, whose tags
+  -- both galleries use.
+  local tagsList = replacePeople and not isVideo and hasPeople(photo)
+  metadata.tags = tagList(photo, settings, excludePeople, replacePeople, flatWithHierarchical or tagsList)
+
+  return metadata
 end
 
 --- Writes a sidecar to a file.

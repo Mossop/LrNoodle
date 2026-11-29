@@ -39,6 +39,9 @@ M.permissions = {
   "album.download",
   "albumAsset.create",
   "albumAsset.delete",
+  "tag.create",
+  "tag.asset",
+  "server.about",
   "user.read",
 }
 -- Immich rejects permissions it doesn't know.

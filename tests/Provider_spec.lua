@@ -2176,4 +2176,277 @@ describe("Provider", function()
       assert.are.equal(0, #lr.http.requests)
     end)
   end)
+
+  describe("updateMetadata", function()
+    local photo, otherPhoto, published, copy, collection, other, service
+
+    before_each(function()
+      photo = newPhoto(1, {
+        dateTimeOriginal = 0,
+        dateTimeOriginalISO8601 = "2024-03-01T10:15:00",
+        rating = 3,
+        formatted = { caption = "A tower", keywordTagsForExport = "Paris, France" },
+      })
+      otherPhoto = newPhoto(2)
+      published = newPublishedPhoto(photo, "asset")
+      copy = newPublishedPhoto(photo, "asset")
+      collection = newCollection(10, "Holiday", "album", { published, newPublishedPhoto(otherPhoto, "otherAsset") })
+      other = newCollection(11, "Other", "otherAlbum", { copy })
+      service = newService({ collection, other }, settings)
+    end)
+
+    local function update(photos)
+      local outcome
+      ProgressScope.new("Update", 1, function(scope)
+        outcome = { pcall(Provider.updateMetadata, service, photos or { photo }, scope) }
+      end)
+      if not outcome[1] then
+        error(outcome[2], 0)
+      end
+      return outcome[2]
+    end
+
+    -- Responds to the server's details saying which gallery it is.
+    local function about(repository)
+      lr.respondJson(200, { version = "v3.4.1", repository = repository or "open-noodle/gallery" })
+    end
+
+    -- Responds to fetching the asset, then to the server's details.
+    local function asset(fields)
+      local response = { id = "asset", isTrashed = false, tags = {} }
+      for key, value in pairs(fields or {}) do
+        response[key] = value
+      end
+      lr.respondJson(200, response)
+      about()
+    end
+
+    -- Responds to updating the asset, which comes after changing its tags.
+    local function updated()
+      lr.respondJson(200, { id = "asset" })
+    end
+
+    it("sends the metadata once per asset and makes the tags match", function()
+      published.edited = true
+      asset({ tags = { { id = "t-old", value = "Added in the gallery" }, { id = "t-paris", value = "Paris" } } })
+      lr.respondJson(200, { { id = "asset", success = true } })
+      lr.respondJson(200, { { id = "t-france", value = "France" } })
+      lr.respondJson(200, { count = 1 })
+      updated()
+
+      assert.are.same({ updated = 1, missing = 0, republish = 0 }, update())
+      -- The update writes the sidecar, so it must see the new tags.
+      assert.are.same({
+        "GET /assets/asset",
+        "GET /server/about",
+        "DELETE /tags/t-old/assets",
+        "PUT /tags",
+        "PUT /tags/assets",
+        "PUT /assets/asset",
+      }, calls())
+      assert.are.same({ ids = { "asset" } }, requestBody(3))
+      assert.are.same({ tags = { "France" } }, requestBody(4))
+      assert.are.same({ tagIds = { "t-france" }, assetIds = { "asset" } }, requestBody(5))
+      assert.are.same(
+        { description = "A tower", rating = 3, dateTimeOriginal = "2024-03-01T10:15:00" },
+        requestBody(6)
+      )
+      -- More than the metadata may have changed.
+      assert.is_true(published.edited)
+      assert.is_false(copy.edited)
+      assert.are.same({}, lr.catalog.writeActions)
+    end)
+
+    it("clears what Lightroom doesn't have", function()
+      photo.metadata = { formatted = {} }
+      asset()
+      updated()
+
+      assert.are.same({ updated = 1, missing = 0, republish = 0 }, update())
+      assert.are.same({ "GET /assets/asset", "GET /server/about", "PUT /assets/asset" }, calls())
+      assert.matches('"rating":null', lr.http.requests[3].body)
+      assert.are.same({ description = "" }, requestBody(3))
+    end)
+
+    it("removes every tag but republishes since the gallery may restore them", function()
+      photo.metadata = { formatted = {} }
+      asset({ tags = { { id = "t-old", value = "Old" } } })
+      lr.respondJson(200, { { id = "asset", success = true } })
+      updated()
+
+      assert.are.same({ updated = 1, missing = 0, republish = 1 }, update())
+      assert.are.same(
+        { "GET /assets/asset", "GET /server/about", "DELETE /tags/t-old/assets", "PUT /assets/asset" },
+        calls()
+      )
+      assert.is_true(published.edited)
+      assert.is_true(copy.edited)
+    end)
+
+    describe("with hierarchical keywords", function()
+      before_each(function()
+        service.settings = {
+          url = settings.url,
+          apiKey = settings.apiKey,
+          serviceId = settings.serviceId,
+          LR_metadata_keywordOptions = "lightroomHierarchical",
+        }
+        photo.metadata.keywords = { catalog.newKeyword("Paris", catalog.newKeyword("France")) }
+      end)
+
+      -- Responds to adding the tags and to the update, then returns the tags
+      -- added.
+      local function tagsAdded()
+        lr.respondJson(200, { { id = "t1", value = "France/Paris" } })
+        lr.respondJson(200, { count = 1 })
+        updated()
+
+        assert.are.same({ updated = 1, missing = 0, republish = 0 }, update())
+        for i, request in ipairs(lr.http.requests) do
+          if request.url == "https://gallery.example.com/api/tags" then
+            return requestBody(i).tags
+          end
+        end
+      end
+
+      it("adds flat tags too for Noodle Gallery", function()
+        lr.respondJson(200, { id = "asset", isTrashed = false, tags = {} })
+        about("open-noodle/gallery")
+
+        assert.are.same({ "France/Paris", "Paris", "France" }, tagsAdded())
+      end)
+
+      it("leaves out the flat tags for Immich", function()
+        lr.respondJson(200, { id = "asset", isTrashed = false, tags = {} })
+        about("immich-app/immich")
+
+        assert.are.same({ "France/Paris" }, tagsAdded())
+      end)
+
+      it("checks for shared spaces when the repository isn't known", function()
+        lr.respondJson(200, { id = "asset", isTrashed = false, tags = {} })
+        about("someone/fork")
+        lr.respond({ status = 404 })
+
+        assert.are.same({ "France/Paris" }, tagsAdded())
+        assert.are.equal("GET /shared-spaces", calls()[3])
+      end)
+
+      it("checks for shared spaces when the API key can't read the server's details", function()
+        lr.respondJson(200, { id = "asset", isTrashed = false, tags = {} })
+        lr.respond({ status = 403 })
+        lr.respond({ status = 403 })
+
+        assert.are.same({ "France/Paris", "Paris", "France" }, tagsAdded())
+        assert.are.equal("GET /shared-spaces", calls()[3])
+      end)
+    end)
+
+    it("skips photos with nothing published and assets that no longer exist", function()
+      lr.respond({ status = 404 })
+
+      assert.are.same({ updated = 0, missing = 1, republish = 0 }, update({ photo, newPhoto(3) }))
+      assert.are.same({ "GET /assets/asset" }, calls())
+    end)
+
+    it("republishes a photo whose location the gallery can't remove", function()
+      asset({ exifInfo = { latitude = 51.5, longitude = -0.12 }, tags = { { id = "t-paris", value = "Paris" } } })
+      lr.respondJson(200, { { id = "t-france", value = "France" } })
+      lr.respondJson(200, { count = 1 })
+      updated()
+
+      assert.are.same({ updated = 1, missing = 0, republish = 1 }, update())
+      assert.is_true(published.edited)
+      assert.is_true(copy.edited)
+      assert.are.same({ "Update Published Photos" }, lr.catalog.writeActions)
+    end)
+
+    describe("for a photo with a location", function()
+      before_each(function()
+        photo.metadata.gps = { latitude = 48.8584, longitude = 2.2945 }
+        photo.metadata.formatted.keywordTagsForExport = "Paris"
+      end)
+
+      local function located(localDateTime, latitude)
+        asset({
+          exifInfo = { latitude = latitude or 48.8584, longitude = 2.2945 },
+          localDateTime = localDateTime,
+          tags = { { id = "t-paris", value = "Paris" } },
+        })
+        updated()
+      end
+
+      it("sets the location but not the capture time", function()
+        located("2024-03-01T10:15:00.000Z")
+
+        assert.are.same({ updated = 1, missing = 0, republish = 0 }, update())
+        assert.are.same(
+          { description = "A tower", rating = 3, latitude = 48.8584, longitude = 2.2945 },
+          requestBody(3)
+        )
+        assert.is_false(published.edited)
+      end)
+
+      it("republishes it if the capture time differs", function()
+        located("2024-03-01T11:15:00.000Z")
+
+        assert.are.same({ updated = 1, missing = 0, republish = 1 }, update())
+        assert.is_nil(requestBody(3).dateTimeOriginal)
+        assert.is_true(published.edited)
+        assert.is_true(copy.edited)
+      end)
+
+      it("republishes it if the location changes", function()
+        located("2024-03-01T10:15:00.000Z", 51.5)
+
+        assert.are.same({ updated = 1, missing = 0, republish = 1 }, update())
+        assert.are.equal(48.8584, requestBody(3).latitude)
+        assert.is_true(published.edited)
+      end)
+
+      it("doesn't count it if it is already waiting to be republished", function()
+        published.edited = true
+        copy.edited = true
+        located("2024-03-01T11:15:00.000Z")
+
+        assert.are.same({ updated = 1, missing = 0, republish = 0 }, update())
+        assert.are.same({}, lr.catalog.writeActions)
+      end)
+
+      it("counts it once if only some copies are waiting to be republished", function()
+        published.edited = true
+        located("2024-03-01T11:15:00.000Z")
+
+        assert.are.same({ updated = 1, missing = 0, republish = 1 }, update())
+        assert.is_true(copy.edited)
+      end)
+
+      it("compares the wall-clock time when Lightroom knows the offset", function()
+        photo.metadata.dateTimeOriginalISO8601 = "2024-03-01T10:15:00.123+01:00"
+        located("2024-03-01T10:15:00.000Z")
+
+        assert.are.same({ updated = 1, missing = 0, republish = 0 }, update())
+      end)
+    end)
+
+    it("throws on failure after saving the photos to republish", function()
+      otherPhoto.metadata = { formatted = {} }
+      lr.respondJson(200, {
+        id = "asset",
+        isTrashed = false,
+        exifInfo = { latitude = 51.5, longitude = -0.12 },
+        tags = { { id = "t-france", value = "France" }, { id = "t-paris", value = "Paris" } },
+      })
+      about()
+      lr.respondJson(200, { id = "asset" })
+      -- The gallery is only identified once.
+      lr.respondJson(200, { id = "otherAsset", isTrashed = false, tags = {} })
+      lr.respond({ status = 401 })
+
+      assert.has_error(function()
+        update({ photo, otherPhoto })
+      end, "The API key was rejected by the gallery.")
+      assert.is_true(published.edited)
+    end)
+  end)
 end)

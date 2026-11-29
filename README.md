@@ -18,6 +18,10 @@ The plugin works with both Noodle Gallery and Immich. It only uses features Immi
 Noodle Gallery's shared spaces, which it handles where present and skips on Immich. It has only been
 full tested with Noodle Gallery so far. If you use it with Immich, please report any problems.
 
+With hierarchical keywords, Noodle Gallery creates tags from both the hierarchical and the flat keywords,
+while Immich only uses the hierarchical ones. [Update Metadata in Gallery](#updating-metadata-in-the-gallery)
+gives the same tags as an upload to whichever gallery you use.
+
 ## Installation
 
 1. Download `LrNoodle.zip` and unzip it to get `LrNoodle.lrplugin`.
@@ -46,7 +50,10 @@ The API key can be given every permission, or limited to just the ones the plugi
   the rest),
 - every `album` permission (`album.read`, `album.create`, `album.update`, `album.delete` and the rest),
 - `albumAsset.create` and `albumAsset.delete`,
+- `tag.create` and `tag.asset`, for updating metadata in the gallery,
 - `user.read`,
+- `server.about` (optional), so the plugin can tell Noodle Gallery from Immich. Without it the plugin checks
+  whether the gallery has shared spaces instead,
 - `sharedSpaceAsset.create` (Noodle Gallery only), so a changed photo's new asset can be added to the shared
   spaces the old one was in.
 
@@ -99,6 +106,24 @@ gallery and fixes what it can:
 It looks at every asset in your gallery, so it can take a while for a large library. Assets in the locked
 folder aren't checked.
 
+## Updating metadata in the gallery
+
+**File › Plug-in Extras › Update Metadata in Gallery** sends Lightroom's current metadata for the selected
+photos, or every photo in the filmstrip if none are selected, to the gallery without uploading them again.
+It replaces the gallery's caption, rating, location and tags with what publishing would upload, following
+the publish settings as described under [Videos](#videos) and [Person tags](#person-tags). Tags added in the
+gallery are removed. Photos that have never been published are skipped.
+
+Photos marked to be republished are updated too but stay marked, since more than their metadata may have
+changed. Some changes can only be made by republishing, so these photos are marked to be republished
+instead, and the number newly marked is reported:
+
+- The gallery has a location that Lightroom wouldn't upload. The gallery can't remove a location.
+- The photo has a location and its capture time differs from the gallery's, or its location is changing.
+  The gallery shows the capture time in the location's time zone, which the plugin can't work out.
+- The gallery has tags but Lightroom wouldn't upload any. The gallery may restore tags from the keywords
+  in the uploaded file when every tag is removed.
+
 ## Videos
 
 Lightroom doesn't embed metadata in exported videos, so the plugin uploads videos with an XMP sidecar file
@@ -125,7 +150,9 @@ the publish settings, enabled only when the Metadata section includes person inf
   which the gallery uses instead of the embedded keywords.
 - **Replacement tag**: added to photos with people in place of the person keywords. Use `/` to nest tags,
   e.g. `Subjects/People`. If it is empty, a photo whose only exported keywords are people keeps them as
-  tags, since the gallery ignores an empty list of tags in a sidecar.
+  tags when it is uploaded, since the gallery ignores an empty list of tags in a sidecar. [Update Metadata in
+  Gallery](#updating-metadata-in-the-gallery) leaves such a photo with no tags instead. Set a replacement
+  tag to avoid both.
 - **Leave people out of video tags too**: videos have no face regions, so by default their person keywords
   stay as tags. Check this to treat them like photos.
 
@@ -134,7 +161,8 @@ The gallery only creates people from face regions if "Import faces" is enabled i
 ### Known limitations
 
 - Changing only a video's metadata may not update the gallery. The video file itself is unchanged, so the
-  gallery treats the upload as a duplicate and may ignore the new metadata.
+  gallery treats the upload as a duplicate and may ignore the new metadata. Use
+  [Update Metadata in Gallery](#updating-metadata-in-the-gallery) instead.
 - The gallery has no title field, so a video's title is not shown.
 
 ## Troubleshooting

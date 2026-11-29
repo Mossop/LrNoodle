@@ -20,7 +20,15 @@ local UPLOAD_TIMEOUT = 300
 ---@field private apiUrl string
 ---@field private apiKey string
 ---@field private spacesUnsupported boolean? Set once the server has shown it has no shared spaces.
+---@field private noodle boolean? Whether the server is Noodle Gallery, once known.
 local API = {}
+
+-- Whether each repository the server can report being built from is Noodle
+-- Gallery.
+local KNOWN_REPOSITORIES = {
+  ["open-noodle/gallery"] = true,
+  ["immich-app/immich"] = false,
+}
 
 ---@param body string?
 ---@param headers table?
@@ -376,6 +384,36 @@ function API:copyFromAsset(old, newId)
   return true
 end
 
+--- Sets an asset's metadata. Any field left out is unchanged.
+---@param id string
+---@param metadata AssetMetadataUpdate
+---@return Asset | Error
+function API:updateAsset(id, metadata)
+  return self:request("PUT", "/assets/" .. id, metadata)
+end
+
+--- Finds tags by their full paths, e.g. "Places/France/Paris", creating any
+--- that don't exist along with their parents.
+---@param values string[]
+---@return Tag[] | Error
+function API:upsertTags(values)
+  return self:request("PUT", "/tags", { tags = values })
+end
+
+---@param tagIds string[]
+---@param assetIds string[]
+---@return true | Error
+function API:tagAssets(tagIds, assetIds)
+  return self:request("PUT", "/tags/assets", { tagIds = tagIds, assetIds = assetIds })
+end
+
+---@param tagId string
+---@param assetIds string[]
+---@return BulkIdResult[] | Error
+function API:untagAssets(tagId, assetIds)
+  return self:request("DELETE", "/tags/" .. tagId .. "/assets", { ids = assetIds })
+end
+
 ---@param id string
 ---@return Album | Error
 function API:getAlbum(id)
@@ -432,6 +470,49 @@ function API:getAssetSpaces(assetIds)
   end
 
   return spaces
+end
+
+--- Whether the server is Noodle Gallery rather than Immich. The repository the
+--- server was built from says which, if it is a known one and the API key may
+--- read it. Otherwise a server with shared spaces is taken to be Noodle
+--- Gallery. Immich reports listing them as not found, whereas Noodle Gallery
+--- lists them, or rejects the API key if it may not read them.
+---@return boolean | Error
+function API:isNoodle()
+  if self.noodle ~= nil then
+    return self.noodle
+  end
+
+  local about = self:request("GET", "/server/about")
+  if Utils.isError(about) then
+    if Utils.error(about).code ~= "badApiKey" then
+      return Utils.error(about)
+    end
+    logger:debug("Not allowed to read the server's details")
+  else
+    local repository = Utils.result(about).repository
+    local known = KNOWN_REPOSITORIES[tostring(repository)]
+    if known ~= nil then
+      logger:debug("Server is built from", repository, known and "so is Noodle Gallery" or "so is Immich")
+      self.noodle = known
+      return known
+    end
+    logger:debug("Server is built from unknown repository", repository)
+  end
+
+  local spaces = self:request("GET", "/shared-spaces")
+  if Utils.isError(spaces) then
+    local code = Utils.error(spaces).code
+    if code ~= "notFound" and code ~= "badApiKey" then
+      return Utils.error(spaces)
+    end
+  end
+
+  self.noodle = not (Utils.isError(spaces) and Utils.error(spaces).code == "notFound")
+  logger:debug(
+    self.noodle and "Server has shared spaces so is Noodle Gallery" or "Server has no shared spaces so is Immich"
+  )
+  return self.noodle
 end
 
 ---@param spaceId string

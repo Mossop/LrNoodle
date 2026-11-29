@@ -10,6 +10,8 @@ Immich compatible; the spec is at `https://gallery.clantownsend.com/api/spec.jso
     publishing, deletion, album and verification logic.
   - `VerifyRemote.lua`: the Verify Remote Status menu item. Runs `Provider.verifyService` for each of the
     plugin's publish services and reports the result.
+  - `UpdateMetadata.lua`: the Update Metadata in Gallery menu item. Runs `Provider.updateMetadata` for the
+    target photos in each of the plugin's publish services and reports the result.
   - `API.lua`: all server communication. Every call returns `T | Error`.
   - `Sidecar.lua`: builds XMP sidecars for videos from Lightroom metadata, filtered by the publish settings,
     and tag-only sidecars for photos with people.
@@ -56,10 +58,19 @@ Use mise tasks, not the tools directly: `mise r test`, `mise r stylua`, `mise r 
   treated like any other (see the user decisions below).
 - Tags come from a `digiKam:TagsList` if there is one, otherwise from the union of `HierarchicalSubject` and
   `Keywords`. A sidecar's values override the embedded ones key by key, but an empty `TagsList` is ignored.
+  The union is Noodle only (https://github.com/open-noodle/gallery/pull/575). Immich ignores `Keywords`
+  when there is a `HierarchicalSubject`, so with hierarchical keywords it creates no flat tags. Both use
+  every tag in a `TagsList`. `updateMetadata` must leave the same tags as a fresh upload to whichever server
+  it is, so it asks `API:isNoodle`.
 - `PUT /assets/copy` copies the sidecar by default. The plugin always sends `sidecar = false` so a new
   sidecar isn't overwritten.
 - `DELETE /assets` moves to the trash unless `force = true`.
 - Validation errors return `message` as an array of strings.
+- `PUT /assets/{id}` can't clear a location, and clears a rating only with `null` (`json.null`). It takes
+  `dateTimeOriginal` as an instant, a time without an offset being UTC, and for an asset with a location
+  shows it in the location's time zone. Noodle also recomputes the shown time when the location changes;
+  Immich doesn't. So `updateMetadata` only sends capture times for photos without a location and marks the
+  others to be republished if their time or location differs.
 - Assets can't be searched by their metadata, and `hasMetadata` is true even for assets with none, so finding
   the service's assets means reading `GET /assets/{id}/metadata` for each one. The sync stream would give
   the metadata in one request but rejects API keys.
@@ -116,6 +127,12 @@ only endpoints (currently just shared spaces: `POST /assets/spaces`, `POST /shar
 must degrade gracefully: Immich returns 404 for them, which `getAssetSpaces` treats as no spaces and
 remembers so it doesn't ask again.
 
+Where the servers behave differently, `API:isNoodle` says which one it is. It reads `repository` from
+`GET /server/about` ("open-noodle/gallery" or "immich-app/immich"). If that is unknown, or the API key lacks
+the optional `server.about` permission, it falls back to `GET /shared-spaces`: Immich returns 404, Noodle
+returns the spaces, or 403 when the key lacks `sharedSpace.read` (as the plugin's key does). Both servers
+report the same version, so the version can't be used.
+
 ## User decisions to respect
 
 - API key auth (`x-api-key`), stored with `LrPasswords` keyed by the gallery URL, never in the preset
@@ -130,6 +147,9 @@ remembers so it doesn't ask again.
   optional replacement tag (`peopleReplacementTag`), so people come from the face regions alone. An empty
   replacement tag is allowed and only warned about in the settings dialog. Videos do the same only when
   `replacePeopleInVideos` is also set.
+- Without a replacement tag, a photo whose only exported keywords are people gets an empty `TagsList`, which
+  the gallery ignores, so an upload keeps the people as tags, while `updateMetadata` leaves it with no tags.
+  This is known and handled by the replacement tag option, and documented in README.md. Don't raise it.
 - The Person Tags section is at the bottom of the dialog, since plug-in sections can't go next to Metadata.
   Its controls are disabled, not hidden, when the metadata settings exclude people, since Lightroom can't
   hide a whole section. The rows below the main checkbox are hidden while it is unchecked. Rows and columns

@@ -41,6 +41,11 @@ describe("json", function()
     end)
   end)
 
+  it("encodes json.null as null", function()
+    assert.are.equal("null", json.encode(json.null))
+    assert.are.equal('{"rating":null}', json.encode({ rating = json.null }))
+  end)
+
   it("rejects circular references", function()
     local value = {}
     value.self = value
