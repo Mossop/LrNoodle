@@ -245,6 +245,11 @@ describe("Provider against a real server", function()
       assert.same({ collection.remoteId }, albumsFor(existing.id))
       -- Nothing is copied over the existing asset.
       assert.is_false(ok(api:getAsset(existing.id)).isFavorite)
+      -- Lightroom now owns it.
+      assert.same(
+        { publishService = server.settings().serviceId, photoUuid = "uuid-1" },
+        ok(api:getUploadSource(existing.id))
+      )
       server.waitUntilDeleted(api, oldId)
     end)
 
@@ -264,6 +269,10 @@ describe("Provider against a real server", function()
 
       assert.are.equal(existing.id, published.remoteId)
       assert.same({ collection.remoteId }, albumsFor(existing.id))
+      assert.same(
+        { publishService = server.settings().serviceId, photoUuid = "uuid-1" },
+        ok(api:getUploadSource(existing.id))
+      )
 
       catalog.editPhoto(service, photo)
       publish(service, collection)

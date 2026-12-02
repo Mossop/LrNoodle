@@ -56,6 +56,9 @@ Use mise tasks, not the tools directly: `mise r test`, `mise r stylua`, `mise r 
   identical file. That asset may not have been uploaded by the plugin, so the upload that matched it uses
   it as is: nothing is copied over it and it isn't deleted. Once it is recorded as a photo's asset it is
   treated like any other (see the user decisions below).
+- The server only stores the `LrNoodle` metadata sent with an upload when the upload creates an asset. For
+  a duplicate, `uploadRendition` sets it with `API:setUploadSource` before the asset is recorded, so
+  `verifyService` treats the asset as one the service uploaded. If that fails the photo fails to publish.
 - Tags come from a `digiKam:TagsList` if there is one, otherwise from the union of `HierarchicalSubject` and
   `Keywords`. A sidecar's values override the embedded ones key by key, but an empty `TagsList` is ignored.
   The union is Noodle only (https://github.com/open-noodle/gallery/pull/575). Immich ignores `Keywords`
@@ -157,10 +160,11 @@ report the same version, so the version can't be used.
   settings comes from plain properties
   set by observers in `startDialog` (e.g. `includesPeople`), since a multi-key `bind` didn't work.
 - Published photo URLs are `<gallery>/photos/<assetId>`.
-- An asset recorded for a photo through a duplicate upload response, e.g. one uploaded by the gallery's
-  mobile app, is replaced and permanently deleted like a plugin-uploaded asset if the photo later changes.
-  The plugin can't tell the two apart since only the asset ID is stored, and this is accepted, including
-  losing the asset's original file. README.md documents it.
+- Once a photo is in Lightroom, Lightroom owns its original. An asset recorded for a photo through a
+  duplicate upload response, e.g. one uploaded by the gallery's mobile app, is given the service's
+  `LrNoodle` metadata and treated exactly like a plugin-uploaded asset, including being replaced and
+  permanently deleted if the photo later changes and losing its original file. Duplicates are very rare
+  since Lightroom re-encodes photos on export. README.md documents it.
 - Problems caused by virtual copies that render byte-identical files, and so share one asset through a
   duplicate upload response, are intentionally ignored. Don't raise them, propose fixes for them or ask
   about them.

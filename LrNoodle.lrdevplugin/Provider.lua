@@ -528,8 +528,17 @@ local function uploadRendition(api, assets, rendition, plan, path, settings, tra
   local uploadedRendition = { assetId = result.id }
 
   if result.status == "duplicate" then
-    -- The server already has an identical file, possibly one we don't own,
-    -- so use it as it is rather than copying over it.
+    -- The server already has an identical file, possibly uploaded some other
+    -- way, so use it as it is rather than copying over it. The server doesn't
+    -- store the metadata for a duplicate, so it is set here since Lightroom
+    -- now owns the asset.
+    logger:debug("Photo", photoId, "recording the publish service on existing asset", result.id)
+    local recorded = api:setUploadSource(result.id, source)
+    if Utils.isError(recorded) then
+      logger:debug("Photo", photoId, "failed to set upload source of", result.id, Utils.errorString(recorded))
+      return Utils.error(recorded)
+    end
+
     if #plan.candidates > 0 then
       logger:debug("Photo", photoId, "using existing asset", result.id, "without replacing an asset")
     end

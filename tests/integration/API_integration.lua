@@ -480,6 +480,29 @@ describe("API against a real server", function()
       assert.same(source, ok(api:getUploadSource(withSource)))
       assert.is_false(ok(api:getUploadSource(without)))
     end)
+
+    it("doesn't store the plugin's metadata for a duplicate", function()
+      local source = { publishService = "service", photoUuid = "photo" }
+      local path = server.photo()
+      local first = ok(api:uploadAsset(path, "photo.jpg", dates))
+      local second = ok(api:uploadAsset(path, "photo.jpg", dates, source))
+      os.remove(path)
+
+      assert.are.equal("duplicate", second.status)
+      assert.is_false(ok(api:getUploadSource(first.id)))
+    end)
+
+    it("sets the plugin's metadata on an existing asset", function()
+      local id = upload()
+      local first = { publishService = "service", photoUuid = "photo" }
+      local second = { publishService = "other", photoUuid = "another" }
+
+      assert.is_true(ok(api:setUploadSource(id, first)))
+      assert.same(first, ok(api:getUploadSource(id)))
+
+      assert.is_true(ok(api:setUploadSource(id, second)))
+      assert.same(second, ok(api:getUploadSource(id)))
+    end)
   end)
 
   describe("shared spaces", function()

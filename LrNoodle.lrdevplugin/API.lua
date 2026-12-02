@@ -260,6 +260,21 @@ function API:getUploadSource(id)
   return false
 end
 
+--- Stores the "LrNoodle" metadata on an existing asset, replacing any there.
+---@param id string
+---@param source UploadSource
+---@return true | Error
+function API:setUploadSource(id, source)
+  logger:debug("Setting upload source of asset", id, source.publishService, source.photoUuid)
+  local result = self:request("PUT", "/assets/" .. id .. "/metadata", {
+    items = { { key = "LrNoodle", value = source } },
+  })
+  if Utils.isError(result) then
+    return Utils.error(result)
+  end
+  return true
+end
+
 ---@param ids string[]
 ---@return true | Error
 function API:restoreAssets(ids)
@@ -270,7 +285,7 @@ end
 ---@param fileName string
 ---@param dates AssetDates
 ---@param source UploadSource? Stored as the asset's "LrNoodle" metadata. The server only stores it when the
----upload creates an asset, not for a duplicate.
+---upload creates an asset, not for a duplicate, so use setUploadSource for a duplicate.
 ---@param sidecarPath string? An XMP sidecar file with metadata for the asset.
 ---@return UploadResult | Error
 function API:uploadAsset(filePath, fileName, dates, source, sidecarPath)

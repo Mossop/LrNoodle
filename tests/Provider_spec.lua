@@ -1221,12 +1221,35 @@ describe("Provider", function()
 
       albumExists()
       lr.respondJson(200, { id = "phone", status = "duplicate" })
+      lr.respondJson(200, {})
       lr.respondJson(200, { { id = "phone", success = false, error = "no_permission" } })
 
       publish(exportContext)
 
-      assert.are.same({ "GET /albums/album", "MULTIPART /assets", "PUT /albums/album/assets" }, calls())
+      assert.are.same({
+        "GET /albums/album",
+        "MULTIPART /assets",
+        "PUT /assets/phone/metadata",
+        "PUT /albums/album/assets",
+      }, calls())
       assert.is_truthy(rendition.failure)
+    end)
+
+    it("fails a photo whose duplicate asset can't be given the plugin's metadata", function()
+      local collection = newCollection(10, "Holiday", "album")
+      local rendition = newRendition(newPhoto(1), "old")
+      local exportContext = newExportContext(newService({ collection }), collection, { rendition })
+
+      albumExists()
+      lr.respondJson(200, { id = "phone", status = "duplicate" })
+      lr.respond({ status = 500 })
+
+      publish(exportContext)
+
+      -- Neither the duplicate nor the old asset is deleted.
+      assert.are.same({ "GET /albums/album", "MULTIPART /assets", "PUT /assets/phone/metadata" }, calls())
+      assert.are.equal("The gallery returned an error: 500", rendition.failure)
+      assert.is_nil(rendition.recordedId)
     end)
 
     it("deletes the uploaded asset when cancelled and still cancels", function()
@@ -1388,6 +1411,7 @@ describe("Provider", function()
 
       albumExists()
       lr.respondJson(200, { id = "phone", status = "duplicate" })
+      lr.respondJson(200, {})
       lr.respondJson(200, { { id = "phone", success = true } })
       lr.respondJson(200, { id = "old", isTrashed = false })
       noSpaces()
@@ -1400,13 +1424,18 @@ describe("Provider", function()
       assert.are.same({
         "GET /albums/album",
         "MULTIPART /assets",
+        "PUT /assets/phone/metadata",
         "PUT /albums/album/assets",
         "GET /assets/old",
         "POST /assets/spaces",
         "GET /albums?assetId=old",
         "DELETE /assets",
       }, calls())
-      assert.are.same({ ids = { "old" }, force = true }, requestBody(7))
+      -- The server doesn't store the metadata sent with a duplicate upload.
+      assert.are.same({
+        items = { { key = "LrNoodle", value = { publishService = "service-uuid", photoUuid = "uuid-1" } } },
+      }, requestBody(3))
+      assert.are.same({ ids = { "old" }, force = true }, requestBody(8))
       assert.are.equal("phone", rendition.recordedId)
     end)
 
@@ -1417,6 +1446,7 @@ describe("Provider", function()
 
       albumExists()
       lr.respondJson(200, { id = "phone", status = "duplicate" })
+      lr.respondJson(200, {})
       lr.respondJson(200, { { id = "phone", success = true } })
       lr.respondJson(200, { id = "old", isTrashed = false })
       noSpaces()
@@ -1424,7 +1454,7 @@ describe("Provider", function()
 
       publish(exportContext)
 
-      assert.are.equal(6, #lr.http.requests)
+      assert.are.equal(7, #lr.http.requests)
       assert.are.equal("phone", rendition.recordedId)
     end)
 

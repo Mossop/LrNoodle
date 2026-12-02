@@ -420,6 +420,23 @@ describe("API", function()
     end)
   end)
 
+  describe("setUploadSource", function()
+    it("stores the plugin's metadata", function()
+      lr.respondJson(200, { { key = "LrNoodle", value = source } })
+
+      assert.is_true(newApi():setUploadSource("asset", source))
+      assert.are.equal("PUT", request(1).method)
+      assert.are.equal("https://gallery.example.com/api/assets/asset/metadata", request(1).url)
+      assert.are.same({ items = { { key = "LrNoodle", value = source } } }, body(1))
+    end)
+
+    it("returns errors", function()
+      lr.respond({ status = 500 })
+
+      assert.are.equal("serverError", Utils.error(newApi():setUploadSource("asset", source)).code)
+    end)
+  end)
+
   it("finds the albums containing an asset", function()
     lr.respondJson(200, { { id = "album", albumName = "Holiday" } })
 
