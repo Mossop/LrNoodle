@@ -223,7 +223,7 @@ describe("Provider against a real server", function()
       assert.same(sorted({ firstCollection.remoteId, secondCollection.remoteId }), albumsFor(newId))
     end)
 
-    it("uses an identical asset already on the server as it is", function()
+    it("replaces a photo's asset with an identical asset already on the server", function()
       local photo = catalog.newPhoto(1)
       local published = catalog.newPublishedPhoto(photo)
       local collection = catalog.newCollection(1, "Holiday", nil, { published })
@@ -241,16 +241,64 @@ describe("Provider against a real server", function()
       catalog.editPhoto(service, photo)
       publish(service, collection, { files = { [1] = file } })
 
+      -- Lightroom now owns the existing asset, so it takes over the old one's
+      -- details like a new upload.
       assert.are.equal(existing.id, published.remoteId)
       assert.same({ collection.remoteId }, albumsFor(existing.id))
-      -- Nothing is copied over the existing asset.
-      assert.is_false(ok(api:getAsset(existing.id)).isFavorite)
-      -- Lightroom now owns it.
+      assert.is_true(ok(api:getAsset(existing.id)).isFavorite)
       assert.same(
         { publishService = server.settings().serviceId, photoUuid = "uuid-1" },
         ok(api:getUploadSource(existing.id))
       )
       server.waitUntilDeleted(api, oldId)
+    end)
+
+    it("restores an identical asset from the trash", function()
+      local file = server.photo()
+      local existing = ok(setup:uploadAsset(file, "phone.jpg", { created = 0, modified = 0 }))
+      ok(setup:deleteAssets({ existing.id }))
+      assert.is_true(isTrashed(existing.id))
+
+      local published = catalog.newPublishedPhoto(catalog.newPhoto(1))
+      local collection = catalog.newCollection(1, "Holiday", nil, { published })
+      local service = catalog.newService({ collection })
+
+      publish(service, collection, { files = { [1] = file } })
+
+      assert.are.equal(existing.id, published.remoteId)
+      assert.is_false(isTrashed(existing.id))
+      assert.same({ collection.remoteId }, albumsFor(existing.id))
+    end)
+
+    it("keeps an old asset added in the gallery to a published album its collection doesn't use it in", function()
+      local photo = catalog.newPhoto(1)
+      local first = catalog.newPublishedPhoto(photo)
+      local firstCollection = catalog.newCollection(1, "First", nil, { first })
+      local service = catalog.newService({ firstCollection })
+      publish(service, firstCollection)
+
+      -- A second collection whose copy of the photo uses a different asset, as
+      -- if an earlier publish was interrupted.
+      local otherFile = server.photo()
+      local otherId = ok(api:uploadAsset(otherFile, "other.jpg", { created = 0, modified = 0 })).id
+      os.remove(otherFile)
+      local secondAlbum = ok(api:createAlbum("Second")).id
+      ok(api:addAssetsToAlbum(secondAlbum, { otherId }))
+      local second = catalog.newPublishedPhoto(photo, otherId, true)
+      local secondCollection = catalog.newCollection(2, "Second", secondAlbum, { second })
+      table.insert(service.collections, secondCollection)
+      secondCollection.service = service
+
+      -- Someone adds that asset to the first collection's album in the gallery.
+      ok(setup:addAssetsToAlbum(firstCollection.remoteId, { otherId }))
+
+      catalog.editPhoto(service, photo)
+      publish(service, firstCollection)
+
+      assert.are.equal(first.remoteId, second.remoteId)
+      assert.is_true(second.edited)
+      assert.is_false(isTrashed(otherId))
+      assert.same(sorted({ firstCollection.remoteId, secondAlbum }), albumsFor(otherId))
     end)
 
     it("replaces an identical asset already on the server once the photo changes", function()

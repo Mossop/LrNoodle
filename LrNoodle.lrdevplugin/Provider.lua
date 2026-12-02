@@ -230,6 +230,32 @@ end
 ---one given, keyed by the photo's local identifier.
 ---@field byAsset { [string]: LrPublishedPhoto[] } Published photos in all of the collections, keyed by asset.
 ---@field albums { [string]: string } The albums published from the collections, mapped to the collection's name.
+---@field assetAlbums { [string]: { [string]: boolean } } For each asset, the albums of the collections with a
+---published photo that uses it.
+
+--- Records that a published photo using the asset belongs in the album.
+---@param contents ServiceContents
+---@param assetId string
+---@param albumId string
+local function addAssetAlbum(contents, assetId, albumId)
+  contents.assetAlbums[assetId] = contents.assetAlbums[assetId] or {}
+  contents.assetAlbums[assetId][albumId] = true
+end
+
+--- Records that the collection's published photos belong in the album.
+---@param contents ServiceContents
+---@param collection LrPublishedCollection
+---@param albumId string
+local function addCollectionAlbum(contents, collection, albumId)
+  contents.albums[albumId] = collection:getName()
+
+  for _, published in ipairs(collection:getPublishedPhotos()) do
+    local remoteId = published:getRemoteId()
+    if remoteId then
+      addAssetAlbum(contents, tostring(remoteId), albumId)
+    end
+  end
+end
 
 --- Lists the service's published photos and albums in one pass over its
 --- collections. Photos that have never been published are ignored.
@@ -238,12 +264,12 @@ end
 ---@return ServiceContents
 local function serviceContents(publishService, exclude)
   ---@type ServiceContents
-  local contents = { elsewhere = {}, byAsset = {}, albums = {} }
+  local contents = { elsewhere = {}, byAsset = {}, albums = {}, assetAlbums = {} }
 
   for _, collection in ipairs(Utils.listCollections(publishService)) do
     local albumId = collection:getRemoteId()
     if albumId then
-      contents.albums[tostring(albumId)] = collection:getName()
+      addCollectionAlbum(contents, collection, tostring(albumId))
     end
 
     local excluded = exclude ~= nil and collection.localIdentifier == exclude.localIdentifier
@@ -505,7 +531,7 @@ local function uploadRendition(api, assets, rendition, plan, path, settings, tra
   local uploaded = api:uploadAsset(path, fileName, dates, source, sidecarPath)
 
   if Utils.isSuccess(uploaded) and Utils.result(uploaded).status == "created" then
-    -- A duplicate may be an asset we don't own so is never tracked for deletion.
+    -- A duplicate existed before the upload so is never tracked for deletion.
     tracker.uploadedId = Utils.result(uploaded).id
   end
 
@@ -529,9 +555,15 @@ local function uploadRendition(api, assets, rendition, plan, path, settings, tra
 
   if result.status == "duplicate" then
     -- The server already has an identical file, possibly uploaded some other
-    -- way, so use it as it is rather than copying over it. The server doesn't
-    -- store the metadata for a duplicate, so it is set here since Lightroom
-    -- now owns the asset.
+    -- way. Lightroom owns it from now on, so it is used like a new upload. It
+    -- may be in the trash, which the server doesn't report.
+    local exists = assets.ensure(result.id)
+    if Utils.isError(exists) then
+      logger:debug("Photo", photoId, "failed to check existing asset", result.id, Utils.errorString(exists))
+      return Utils.error(exists)
+    end
+
+    -- The server doesn't store the metadata for a duplicate.
     logger:debug("Photo", photoId, "recording the publish service on existing asset", result.id)
     local recorded = api:setUploadSource(result.id, source)
     if Utils.isError(recorded) then
@@ -539,10 +571,13 @@ local function uploadRendition(api, assets, rendition, plan, path, settings, tra
       return Utils.error(recorded)
     end
 
-    if #plan.candidates > 0 then
-      logger:debug("Photo", photoId, "using existing asset", result.id, "without replacing an asset")
+    -- If the photo already uses the asset there is nothing to copy to it.
+    for _, id in ipairs(plan.candidates) do
+      if id == result.id then
+        logger:debug("Photo", photoId, "already uses existing asset", result.id, "so replacing nothing")
+        return uploadedRendition
+      end
     end
-    return uploadedRendition
   end
 
   -- An asset in the trash is copied without restoring it since it will be
@@ -688,7 +723,7 @@ end
 --- allowed. If the checks fail the assets are kept.
 ---@param api API
 ---@param assetIds string[]
----@param allowedAlbums { [string]: any } Albums an asset may be in and still be deleted.
+---@param allowedAlbums fun(id: string): { [string]: any } The albums each asset may be in and still be deleted.
 ---@param collectionForAlbum { [string]: string } The published albums, for explaining decisions in the log.
 ---@return string[] # The assets that can be deleted.
 local function withoutAssetsUsedElsewhere(api, assetIds, allowedAlbums, collectionForAlbum)
@@ -717,10 +752,11 @@ local function withoutAssetsUsedElsewhere(api, assetIds, allowedAlbums, collecti
         logger:warn("Keeping asset", id, "since checking its albums failed", Utils.errorString(albums))
         keep = true
       else
+        local allowed = allowedAlbums(id)
         for _, album in
           ipairs(Utils.result(albums) --[[@as Album[] ]])
         do
-          if not allowedAlbums[album.id] then
+          if not allowed[album.id] then
             local collectionName = collectionForAlbum[album.id]
             if collectionName then
               logger:debug(
@@ -800,8 +836,11 @@ local function cleanUp(api, cleanup, contents, updates)
   end
 
   -- Nothing was copied from these so keep any that are used somewhere
-  -- Lightroom doesn't control.
-  local staleToDelete = withoutAssetsUsedElsewhere(api, stale, contents.albums, contents.albums)
+  -- Lightroom doesn't control, including a published album that it was added
+  -- to in the gallery rather than through its collection.
+  local staleToDelete = withoutAssetsUsedElsewhere(api, stale, function(id)
+    return contents.assetAlbums[id] or {}
+  end, contents.albums)
   for _, id in ipairs(staleToDelete) do
     table.insert(toDelete, id)
   end
@@ -980,7 +1019,7 @@ local function publishPhotos(exportContext, scope, session)
 
   local contents = serviceContents(exportContext.publishService, exportContext.publishedCollection)
   -- The collection's album may have just been created so isn't recorded yet.
-  contents.albums[albumId] = exportContext.publishedCollection:getName()
+  addCollectionAlbum(contents, exportContext.publishedCollection, albumId)
 
   ---@type Cleanup
   local cleanup = { replaced = {}, stale = {}, staleFor = {} }
@@ -998,6 +1037,10 @@ local function publishPhotos(exportContext, scope, session)
 
   scope:childScope(photoCount, function(renditionScope)
     for _, rendition in renditionScope:iter(exportSession:renditions()) do
+      if rendition.publishedPhotoId then
+        addAssetAlbum(contents, tostring(rendition.publishedPhotoId), albumId)
+      end
+
       local plan = planRendition(rendition, contents.elsewhere[rendition.photo.localIdentifier] or {}, assets)
       plans[rendition.photo.localIdentifier] = plan
 
@@ -1164,7 +1207,9 @@ local function deleteOrphanedAssets(api, publishService, collection, assetIds)
   if ownAlbum then
     allowed[tostring(ownAlbum)] = true
   end
-  orphans = withoutAssetsUsedElsewhere(api, orphans, allowed, contents.albums)
+  orphans = withoutAssetsUsedElsewhere(api, orphans, function()
+    return allowed
+  end, contents.albums)
 
   if #orphans == 0 then
     return true
@@ -1460,7 +1505,10 @@ function Provider.verifyService(publishService, scope)
         end
       end)
 
-      local deletable = withoutAssetsUsedElsewhere(api, orphans, contents.albums, contents.albums)
+      -- Any published album has already lost the orphans.
+      local deletable = withoutAssetsUsedElsewhere(api, orphans, function()
+        return contents.albums
+      end, contents.albums)
       if #deletable > 0 then
         logger:debug("Moving unused assets to the trash", table.concat(deletable, ", "))
         orThrow(api:deleteAssetsIfExists(deletable))

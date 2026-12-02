@@ -71,8 +71,10 @@ The API key can be given every permission, or limited to just the ones the plugi
 - **Photos deleted in the gallery**: if a photo or album has been deleted in the gallery it is uploaded or
   created again the next time you publish. Assets in the gallery's trash are restored.
 - **Duplicates**: if the gallery already has an identical file, for example one uploaded from your phone,
-  that asset is used as it is instead of uploading another copy. From then on Lightroom owns it, so
-  Verify Remote Status treats it like an asset the service uploaded. If you later change the photo in
+  that asset is used instead of uploading another copy, and restored if it is in the gallery's trash. From
+  then on Lightroom owns it: it takes over the albums, favourite and so on of any asset previously
+  published for the photo, and Verify Remote Status treats it like an asset the service uploaded. If you
+  later change the photo in
   Lightroom, that asset is replaced like any other: the new upload takes over its albums, favourite and so
   on, and the existing asset, including its original file, is permanently deleted.
 - **Errors**: if publishing a photo fails part way through, anything uploaded for it is removed again so

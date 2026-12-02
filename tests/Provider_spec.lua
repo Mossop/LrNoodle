@@ -922,6 +922,40 @@ describe("Provider", function()
         assert.are.equal(6, #lr.http.requests)
         assert.is_truthy(lr.logged("not published from Lightroom"))
       end)
+
+      it("in a published album it was added to in the gallery", function()
+        noSpaces()
+        -- The first collection's photo uses a different asset.
+        lr.respondJson(200, { { id = "secondAlbum", albumName = "Second" }, { id = "firstAlbum", albumName = "First" } })
+
+        publish(exportContext)
+
+        assert.are.equal("GET /albums?assetId=stray", calls()[6])
+        assert.are.equal(6, #lr.http.requests)
+        assert.is_truthy(lr.logged("which is in album First but not in its collection First"))
+      end)
+    end)
+
+    it("deletes a stray asset that is only in the albums of collections using it", function()
+      local photo = newPhoto(1)
+      local first = newCollection(11, "First", "firstAlbum", { newPublishedPhoto(photo, "current", false) })
+      local second = newCollection(12, "Second", "secondAlbum", { newPublishedPhoto(photo, "stray", true) })
+      local collection = newCollection(10, "Holiday", "album")
+      local exportContext =
+        newExportContext(newService({ first, second, collection }), collection, { newRendition(photo, nil) })
+
+      albumExists()
+      lr.respondJson(200, { id = "current", isTrashed = false })
+      lr.respondJson(200, { { id = "current", success = true } })
+      lr.respondJson(200, { id = "stray", isTrashed = false })
+      noSpaces()
+      lr.respondJson(200, { { id = "secondAlbum", albumName = "Second" } })
+      lr.respond({ status = 204 })
+
+      publish(exportContext)
+
+      assert.are.equal("DELETE /assets", calls()[7])
+      assert.are.same({ ids = { "stray" }, force = true }, requestBody(7))
     end)
 
     it("marks copies with a stray missing asset as edited", function()
@@ -1221,6 +1255,7 @@ describe("Provider", function()
 
       albumExists()
       lr.respondJson(200, { id = "phone", status = "duplicate" })
+      lr.respondJson(200, { id = "phone", isTrashed = false })
       lr.respondJson(200, {})
       lr.respondJson(200, { { id = "phone", success = false, error = "no_permission" } })
 
@@ -1229,10 +1264,38 @@ describe("Provider", function()
       assert.are.same({
         "GET /albums/album",
         "MULTIPART /assets",
+        "GET /assets/phone",
         "PUT /assets/phone/metadata",
         "PUT /albums/album/assets",
       }, calls())
       assert.is_truthy(rendition.failure)
+    end)
+
+    it("never deletes a duplicate asset when copying to it fails", function()
+      local collection = newCollection(10, "Holiday", "album")
+      local rendition = newRendition(newPhoto(1), "old")
+      local exportContext = newExportContext(newService({ collection }), collection, { rendition })
+
+      albumExists()
+      lr.respondJson(200, { id = "phone", status = "duplicate" })
+      lr.respondJson(200, { id = "phone", isTrashed = false })
+      lr.respondJson(200, {})
+      lr.respondJson(200, { id = "old", isTrashed = false })
+      lr.respond({ status = 500 })
+
+      publish(exportContext)
+
+      -- Neither the duplicate nor the old asset is deleted.
+      assert.are.same({
+        "GET /albums/album",
+        "MULTIPART /assets",
+        "GET /assets/phone",
+        "PUT /assets/phone/metadata",
+        "GET /assets/old",
+        "PUT /assets/copy",
+      }, calls())
+      assert.are.equal("The gallery returned an error: 500", rendition.failure)
+      assert.is_nil(rendition.recordedId)
     end)
 
     it("fails a photo whose duplicate asset can't be given the plugin's metadata", function()
@@ -1242,12 +1305,18 @@ describe("Provider", function()
 
       albumExists()
       lr.respondJson(200, { id = "phone", status = "duplicate" })
+      lr.respondJson(200, { id = "phone", isTrashed = false })
       lr.respond({ status = 500 })
 
       publish(exportContext)
 
       -- Neither the duplicate nor the old asset is deleted.
-      assert.are.same({ "GET /albums/album", "MULTIPART /assets", "PUT /assets/phone/metadata" }, calls())
+      assert.are.same({
+        "GET /albums/album",
+        "MULTIPART /assets",
+        "GET /assets/phone",
+        "PUT /assets/phone/metadata",
+      }, calls())
       assert.are.equal("The gallery returned an error: 500", rendition.failure)
       assert.is_nil(rendition.recordedId)
     end)
@@ -1403,7 +1472,7 @@ describe("Provider", function()
       assert.are.same({}, lr.catalog.writeActions)
     end)
 
-    it("uses a duplicate asset returned when replacing", function()
+    it("replaces the old asset with a duplicate asset like a new upload", function()
       local photo = newPhoto(1)
       local collection = newCollection(10, "Holiday", "album")
       local rendition = newRendition(photo, "old")
@@ -1411,51 +1480,85 @@ describe("Provider", function()
 
       albumExists()
       lr.respondJson(200, { id = "phone", status = "duplicate" })
+      lr.respondJson(200, { id = "phone", isTrashed = false })
       lr.respondJson(200, {})
-      lr.respondJson(200, { { id = "phone", success = true } })
       lr.respondJson(200, { id = "old", isTrashed = false })
+      lr.respond({ status = 204 })
       noSpaces()
-      lr.respondJson(200, { { id = "album", albumName = "Holiday" } })
+      lr.respondJson(200, { { id = "phone", success = true } })
       lr.respond({ status = 204 })
 
       publish(exportContext)
 
-      -- Nothing was copied from the old asset so it is checked before deleting.
+      -- Everything was copied from the old asset so it is deleted unchecked.
       assert.are.same({
         "GET /albums/album",
         "MULTIPART /assets",
+        "GET /assets/phone",
         "PUT /assets/phone/metadata",
-        "PUT /albums/album/assets",
         "GET /assets/old",
+        "PUT /assets/copy",
         "POST /assets/spaces",
-        "GET /albums?assetId=old",
+        "PUT /albums/album/assets",
         "DELETE /assets",
       }, calls())
       -- The server doesn't store the metadata sent with a duplicate upload.
       assert.are.same({
         items = { { key = "LrNoodle", value = { publishService = "service-uuid", photoUuid = "uuid-1" } } },
-      }, requestBody(3))
-      assert.are.same({ ids = { "old" }, force = true }, requestBody(8))
+      }, requestBody(4))
+      assert.are.same({ sourceId = "old", targetId = "phone", sidecar = false }, requestBody(6))
+      assert.are.same({ ids = { "old" }, force = true }, requestBody(9))
       assert.are.equal("phone", rendition.recordedId)
     end)
 
-    it("keeps an old asset not copied to a duplicate when it is used outside Lightroom", function()
+    it("uses a duplicate asset the photo already uses without replacing anything", function()
       local collection = newCollection(10, "Holiday", "album")
-      local rendition = newRendition(newPhoto(1), "old")
+      local rendition = newRendition(newPhoto(1), "current")
       local exportContext = newExportContext(newService({ collection }), collection, { rendition })
 
       albumExists()
-      lr.respondJson(200, { id = "phone", status = "duplicate" })
+      lr.respondJson(200, { id = "current", status = "duplicate" })
+      lr.respondJson(200, { id = "current", isTrashed = false })
       lr.respondJson(200, {})
-      lr.respondJson(200, { { id = "phone", success = true } })
-      lr.respondJson(200, { id = "old", isTrashed = false })
-      noSpaces()
-      lr.respondJson(200, { { id = "album", albumName = "Holiday" }, { id = "handmade", albumName = "Favourites" } })
+      lr.respondJson(200, { { id = "current", success = false, error = "duplicate" } })
 
       publish(exportContext)
 
-      assert.are.equal(7, #lr.http.requests)
-      assert.are.equal("phone", rendition.recordedId)
+      assert.are.same({
+        "GET /albums/album",
+        "MULTIPART /assets",
+        "GET /assets/current",
+        "PUT /assets/current/metadata",
+        "PUT /albums/album/assets",
+      }, calls())
+      assert.are.equal("current", rendition.recordedId)
+      assert.is_nil(rendition.failure)
+    end)
+
+    it("restores a duplicate asset from the trash", function()
+      local collection = newCollection(10, "Holiday", "album")
+      local rendition = newRendition(newPhoto(1), "current")
+      local exportContext = newExportContext(newService({ collection }), collection, { rendition })
+
+      albumExists()
+      lr.respondJson(200, { id = "current", status = "duplicate" })
+      lr.respondJson(200, { id = "current", isTrashed = true })
+      lr.respond({ status = 200 })
+      lr.respondJson(200, {})
+      lr.respondJson(200, { { id = "current", success = false, error = "duplicate" } })
+
+      publish(exportContext)
+
+      assert.are.same({
+        "GET /albums/album",
+        "MULTIPART /assets",
+        "GET /assets/current",
+        "POST /trash/restore/assets",
+        "PUT /assets/current/metadata",
+        "PUT /albums/album/assets",
+      }, calls())
+      assert.are.same({ ids = { "current" } }, requestBody(4))
+      assert.are.equal("current", rendition.recordedId)
     end)
 
     it("always deletes a replaced asset even when it is used outside Lightroom", function()
