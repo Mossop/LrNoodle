@@ -94,10 +94,10 @@ Use mise tasks, not the tools directly: `mise r test`, `mise r stylua`, `mise r 
   candidates (this collection's ID, then the other copies' IDs) are checked in order and the first that exists,
   even in the trash, is replaced. Trashed candidates aren't restored since they are permanently deleted.
 - A replacement uploads a new asset (or matches a duplicate), then copies the old asset's details to it with
-  `copyFromAsset`. The
-  copy doesn't include shared spaces, so `copySpaces` adds the new asset to any space that showed the old
-  asset but doesn't show the new one (spaces linked to albums already show it, since albums are copied).
-  It doesn't include the visibility (archived, hidden, locked) either, so `copyFromAsset` sets that.
+  `copyFromAsset`. The copy doesn't include shared spaces, so `copySpaces` adds the new asset to any space
+  that showed the old asset but doesn't show the new one (spaces linked to albums already show it, since
+  albums are copied). It doesn't include the visibility (archived, hidden, locked) either, so
+  `copyFromAsset` sets that.
 - After publishing, an asset's metadata should match Lightroom's as closely as possible. Lightroom's
   metadata (description, rating, capture date, location, keywords as tags) comes from the new upload and
   wins over anything set in the gallery, even where Lightroom has no value. Only details the gallery alone
@@ -143,8 +143,24 @@ report the same version, so the version can't be used.
 
 - API key auth (`x-api-key`), stored with `LrPasswords` keyed by the gallery URL, never in the preset
   fields. Only https URLs are allowed.
-- Stale and replaced assets are permanently deleted. Orphans from removing photos or collections go to the
-  trash.
+- Permanent deletion versus the trash:
+  - Permanently deleted: replaced and stale assets after a publish, and an asset created by an upload for
+    a photo that then failed to publish. The photo is still in the gallery as its new asset, so these are
+    redundant.
+  - Trashed: orphans from removing photos, deleting a collection, and Verify Remote Status. The photo
+    leaves the gallery entirely, so the trash is the only undo: removals run on the next publish, the
+    gallery copy may be the last one if the photo was also removed from the catalog, and Verify can mistake
+    assets for orphans when run against an older copy of the catalog. The gallery empties its trash itself.
+  - Don't propose changing these to permanent deletes.
+- Shared links don't protect an asset from deletion. If the photo's asset is deleted its shared links
+  should stop working. Don't raise it.
+- Stacks and favourites on a stale asset aren't copied to the photo's current asset and don't protect it
+  from deletion. Stale assets only exist when a photo has different assets in different collections, which
+  is rare, so losing them is accepted. Replaced assets keep them since `PUT /assets/copy` copies both.
+  Don't raise it.
+- Publish services can't be created from presets (the SDK says so), so a `serviceId` can't be duplicated
+  through Lightroom. Two copies of one catalog publishing to the same gallery are out of scope. Don't raise
+  it.
 - Videos get an XMP sidecar on upload rather than metadata set through the API. It mirrors Lightroom's
   export behaviour: "Remove Person Info" drops person keywords and their parents; "Export Containing
   Keywords" affects the flat list but not the hierarchical paths.
@@ -165,10 +181,10 @@ report the same version, so the version can't be used.
 - Published photo URLs are `<gallery>/photos/<assetId>`.
 - Once a photo is in Lightroom, Lightroom owns its original. An asset recorded for a photo through a
   duplicate upload response, e.g. one uploaded by the gallery's mobile app, is given the service's
-  `LrNoodle` metadata and treated exactly like a plugin-uploaded asset, including taking over the details
-  of the asset it replaces, being restored from the trash, and being replaced and
-  permanently deleted if the photo later changes and losing its original file. Duplicates are very rare
-  since Lightroom re-encodes photos on export. README.md documents it.
+  `LrNoodle` metadata and treated exactly like a plugin-uploaded asset: it is restored from the trash,
+  takes over the details of the asset it replaces, and is replaced and permanently deleted if the photo
+  later changes, losing its original file. Duplicates are very rare since Lightroom re-encodes photos on
+  export. README.md documents it.
 - Problems caused by virtual copies that render byte-identical files, and so share one asset through a
   duplicate upload response, are intentionally ignored. Don't raise them, propose fixes for them or ask
   about them.

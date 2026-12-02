@@ -68,15 +68,20 @@ The API key can be given every permission, or limited to just the ones the plugi
   asset. Everything is copied over from the old asset (albums, favourites, shared links and so on, and on
   Noodle Gallery its shared spaces) and the old asset is permanently deleted. Copies of the photo in other
   collections are marked to be republished so they pick up the new asset.
+- **Leftover assets**: if a photo ended up with different assets in different collections, for example
+  after publishing was interrupted, the extra ones are permanently deleted once the photo is republished.
+  Their favourite, stack and shared links aren't carried over. They are kept if they are in a shared
+  space, in an album that isn't published from Lightroom, or in a published album you added them to in the
+  gallery.
 - **Photos deleted in the gallery**: if a photo or album has been deleted in the gallery it is uploaded or
   created again the next time you publish. Assets in the gallery's trash are restored.
 - **Duplicates**: if the gallery already has an identical file, for example one uploaded from your phone,
   that asset is used instead of uploading another copy, and restored if it is in the gallery's trash. From
   then on Lightroom owns it: it takes over the albums, favourite and so on of any asset previously
   published for the photo, and Verify Remote Status treats it like an asset the service uploaded. If you
-  later change the photo in
-  Lightroom, that asset is replaced like any other: the new upload takes over its albums, favourite and so
-  on, and the existing asset, including its original file, is permanently deleted.
+  later change the photo in Lightroom, that asset is replaced like any other: the new upload takes over its
+  albums, favourite and so on, and the existing asset, including its original file, is permanently deleted.
+  This is very unlikely, since Lightroom re-encodes photos when it exports them.
 - **Errors**: if publishing a photo fails part way through, anything uploaded for it is removed again so
   nothing is left behind in the gallery.
 
@@ -94,6 +99,9 @@ A photo is only moved to the gallery's trash if nothing else is using it. It is 
 
 If the plugin can't check, it keeps the photo rather than risk trashing something still in use.
 
+Removed photos go to the trash rather than being permanently deleted, so a mistake can be undone from the
+gallery's trash until the gallery empties it. Shared links to a removed photo stop working.
+
 ## Verifying the gallery
 
 **File › Plug-in Extras › Verify Remote Status** checks every Noodle Gallery publish service against the
@@ -104,7 +112,8 @@ gallery and fixes what it can:
 - Each published album gets any of its collection's photos it is missing, and photos from Lightroom that
   aren't in its collection are removed. Photos added to the album in the gallery are left alone.
 - Assets uploaded by the service that no published photo uses any more are moved to the gallery's trash,
-  unless they are in use as described above.
+  unless they are in use as described above. They aren't permanently deleted, so if you run it against an
+  older copy of your catalog, photos published from the newer one can be restored from the trash.
 
 It looks at every asset in your gallery, so it can take a while for a large library. Assets in the locked
 folder aren't checked.
