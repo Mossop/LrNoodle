@@ -78,12 +78,16 @@ function M.newPublishedPhoto(photo, remoteId, edited)
   return published
 end
 
-function M.newCollection(id, name, remoteId, publishedPhotos)
+-- The settings are the collection's plug-in settings. They default to an
+-- album collection, unlike Lightroom where a collection without settings has
+-- no album, since most tests are about albums.
+function M.newCollection(id, name, remoteId, publishedPhotos, settings)
   local collection = {
     localIdentifier = id,
     name = name,
     remoteId = remoteId,
     publishedPhotos = publishedPhotos or {},
+    settings = settings or { publishToAlbum = true },
   }
 
   function collection:getName()
@@ -96,7 +100,7 @@ function M.newCollection(id, name, remoteId, publishedPhotos)
     return self.publishedPhotos
   end
   function collection:getCollectionInfoSummary()
-    return { isDefaultCollection = false, name = self.name }
+    return { isDefaultCollection = false, name = self.name, collectionSettings = self.settings }
   end
   function collection:getService()
     return self.service

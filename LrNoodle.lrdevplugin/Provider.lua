@@ -64,6 +64,15 @@ function Provider.getCollectionBehaviorInfo(publishSettings) -- luacheck: ignore
   }
 end
 
+--- Whether the collection's photos are added to an album in the gallery. A
+--- collection without an album never records a remote ID.
+---@param collection LrPublishedCollection
+---@return boolean
+local function publishesToAlbum(collection)
+  local settings = collection:getCollectionInfoSummary().collectionSettings or {} --[[@as CollectionSettings]]
+  return settings.publishToAlbum == true
+end
+
 --- Treats an album that no longer exists on the server as success.
 ---@generic T
 ---@param result T | Error
@@ -235,6 +244,8 @@ end
 ---@field albums { [string]: string } The albums published from the collections, mapped to the collection's name.
 ---@field assetAlbums { [string]: { [string]: boolean } } For each asset, the albums of the collections with a
 ---published photo that uses it.
+---@field withAlbum { [LrPublishedPhoto]: boolean } The published photos in collections that add them to an
+---album.
 
 --- Records that a published photo using the asset belongs in the album.
 ---@param contents ServiceContents
@@ -267,13 +278,15 @@ end
 ---@return ServiceContents
 local function serviceContents(publishService, exclude)
   ---@type ServiceContents
-  local contents = { elsewhere = {}, byAsset = {}, albums = {}, assetAlbums = {} }
+  local contents = { elsewhere = {}, byAsset = {}, albums = {}, assetAlbums = {}, withAlbum = {} }
 
   for _, collection in ipairs(Utils.listCollections(publishService)) do
+    -- A collection without an album has no remote ID so adds no albums.
     local albumId = collection:getRemoteId()
     if albumId then
       addCollectionAlbum(contents, collection, tostring(albumId))
     end
+    local withAlbum = publishesToAlbum(collection)
 
     local excluded = exclude ~= nil and collection.localIdentifier == exclude.localIdentifier
     for _, published in ipairs(collection:getPublishedPhotos()) do
@@ -282,6 +295,9 @@ local function serviceContents(publishService, exclude)
         local id = tostring(remoteId)
         contents.byAsset[id] = contents.byAsset[id] or {}
         table.insert(contents.byAsset[id], published)
+        if withAlbum then
+          contents.withAlbum[published] = true
+        end
 
         if not excluded then
           local localId = published:getPhoto().localIdentifier
@@ -631,7 +647,7 @@ end
 
 ---@param api API
 ---@param assets AssetChecker
----@param albumId string
+---@param albumId string? The collection's album, nil for a collection without one.
 ---@param rendition LrExportRendition
 ---@param plan RenditionPlan
 ---@param path string?
@@ -662,20 +678,24 @@ local function publishRendition(api, assets, albumId, rendition, plan, path, set
     return Utils.throw("renderFailed")
   end
 
-  local added = api:addAssetsToAlbum(albumId, { assetId })
-  if Utils.isError(added) then
-    logger:debug("Photo", photoId, "failed to add asset", assetId, "to album", albumId, Utils.errorString(added))
-    return Utils.error(added)
-  end
-
-  for _, result in ipairs(Utils.result(added)) do
-    if not result.success and result.error ~= "duplicate" then
-      logger:debug("Photo", photoId, "album", albumId, "rejected asset", assetId, result.error)
-      return Utils.throw("albumAdd", { tostring(result.error) })
+  if albumId then
+    local added = api:addAssetsToAlbum(albumId, { assetId })
+    if Utils.isError(added) then
+      logger:debug("Photo", photoId, "failed to add asset", assetId, "to album", albumId, Utils.errorString(added))
+      return Utils.error(added)
     end
-  end
 
-  logger:debug("Photo", photoId, "published as asset", assetId, "in album", albumId)
+    for _, result in ipairs(Utils.result(added)) do
+      if not result.success and result.error ~= "duplicate" then
+        logger:debug("Photo", photoId, "album", albumId, "rejected asset", assetId, result.error)
+        return Utils.throw("albumAdd", { tostring(result.error) })
+      end
+    end
+
+    logger:debug("Photo", photoId, "published as asset", assetId, "in album", albumId)
+  else
+    logger:debug("Photo", photoId, "published as asset", assetId, "without an album")
+  end
 
   -- Once the photo references this asset every other published copy of the
   -- photo must reference it too and any other asset previously used for the
@@ -881,8 +901,9 @@ end
 ---@param result PublishResult
 ---@param assets AssetChecker
 ---@param cleanup Cleanup
+---@param contents ServiceContents
 ---@param updates PublishedPhotoUpdate[]
-local function finishPublish(api, photoId, result, assets, cleanup, updates)
+local function finishPublish(api, photoId, result, assets, cleanup, contents, updates)
   local assetId = result.assetId
 
   if result.replacedId then
@@ -906,9 +927,12 @@ local function finishPublish(api, photoId, result, assets, cleanup, updates)
     end
   end
 
-  -- The new asset may not be in the other collections' albums so they need to
-  -- be republished.
+  -- The new asset may not be in the other collections' albums so copies in
+  -- collections with an album need to be republished. A copy in a collection
+  -- without one is then exactly as republishing it would leave it, so it is
+  -- no longer edited.
   for _, other in ipairs(result.changed) do
+    local withAlbum = contents.withAlbum[other] == true
     logger:debug(
       "Photo",
       photoId,
@@ -916,13 +940,13 @@ local function finishPublish(api, photoId, result, assets, cleanup, updates)
       other:getRemoteId(),
       "to",
       assetId,
-      "and marking it edited"
+      withAlbum and "and marking it edited" or "and marking it published since its collection has no album"
     )
     table.insert(updates, {
       published = other,
       remoteId = assetId,
       remoteUrl = api:assetUrl(assetId),
-      edited = true,
+      edited = withAlbum,
     })
   end
 end
@@ -932,7 +956,7 @@ end
 --- it.
 ---@param api API
 ---@param assets AssetChecker
----@param albumId string
+---@param albumId string? The collection's album, nil for a collection without one.
 ---@param rendition LrExportRendition
 ---@param plan RenditionPlan
 ---@param path string?
@@ -1014,15 +1038,24 @@ local function publishPhotos(exportContext, scope, session)
 
   local api = API.new(settings)
 
-  local album = ensureAlbum(api, exportContext, updates)
-  if Utils.isError(album) then
-    error(Utils.errorString(album))
+  ---@type string?
+  local albumId
+  if publishesToAlbum(exportContext.publishedCollection) then
+    local album = ensureAlbum(api, exportContext, updates)
+    if Utils.isError(album) then
+      error(Utils.errorString(album))
+    end
+    albumId = Utils.result(album) --[[@as string]]
+  else
+    logger:debug("Collection", exportContext.publishedCollection:getName(), "publishes without an album")
+    exportContext.exportSession:recordRemoteCollectionUrl(api:timelineUrl())
   end
-  local albumId = Utils.result(album) --[[@as string]]
 
   local contents = serviceContents(exportContext.publishService, exportContext.publishedCollection)
-  -- The collection's album may have just been created so isn't recorded yet.
-  addCollectionAlbum(contents, exportContext.publishedCollection, albumId)
+  if albumId then
+    -- The collection's album may have just been created so isn't recorded yet.
+    addCollectionAlbum(contents, exportContext.publishedCollection, albumId)
+  end
 
   ---@type Cleanup
   local cleanup = { replaced = {}, stale = {}, staleFor = {} }
@@ -1040,7 +1073,7 @@ local function publishPhotos(exportContext, scope, session)
 
   scope:childScope(photoCount, function(renditionScope)
     for _, rendition in renditionScope:iter(exportSession:renditions()) do
-      if rendition.publishedPhotoId then
+      if albumId and rendition.publishedPhotoId then
         addAssetAlbum(contents, tostring(rendition.publishedPhotoId), albumId)
       end
 
@@ -1081,7 +1114,7 @@ local function publishPhotos(exportContext, scope, session)
         if Utils.isError(result) then
           rendition:uploadFailed(Utils.errorString(result))
         else
-          finishPublish(api, rendition.photo.localIdentifier, Utils.result(result), assets, cleanup, updates)
+          finishPublish(api, rendition.photo.localIdentifier, Utils.result(result), assets, cleanup, contents, updates)
         end
       end
     end
@@ -1426,6 +1459,12 @@ function Provider.verifyService(publishService, scope)
       end)
 
       eachWithProgress(steps, Utils.listCollections(publishService), function(_, _, collection)
+        -- Assets added to an album in the gallery by hand stay there.
+        if not publishesToAlbum(collection) then
+          logger:debug("Collection", collection:getName(), "publishes without an album")
+          return
+        end
+
         local remoteId = collection:getRemoteId()
         if not remoteId then
           logger:debug("Collection", collection:getName(), "has no album yet")
@@ -1990,6 +2029,40 @@ function Provider.sectionsForTopOfDialog(f, propertyTable) -- luacheck: ignore p
       }),
     },
   }
+end
+
+--- The album setting can only be chosen when the collection is created.
+---@param f LrViewFactory
+---@param publishSettings PublishSettings
+---@param info table
+---@return table
+function Provider.viewForCollectionSettings(f, publishSettings, info) -- luacheck: ignore publishSettings
+  local settings = info.collectionSettings
+  if settings.publishToAlbum == nil then
+    settings.publishToAlbum = false
+  end
+
+  local creating = info.publishedCollection == nil
+
+  return f:group_box({
+    title = LOC("$$$/LrNoodle/Collection/Title=Noodle Gallery"),
+    fill_horizontal = 1,
+    bind_to_object = settings,
+
+    f:column({
+      spacing = f:control_spacing(),
+
+      f:checkbox({
+        title = LOC("$$$/LrNoodle/Collection/Album=Add photos to an album in the gallery"),
+        value = bind("publishToAlbum"),
+        enabled = creating,
+      }),
+
+      f:static_text({
+        title = LOC("$$$/LrNoodle/Collection/AlbumFixed=This can't be changed once the collection is created."),
+      }),
+    }),
+  })
 end
 
 ---@param f LrViewFactory

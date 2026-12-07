@@ -582,6 +582,12 @@ function API:albumUrl(id)
   return self.baseUrl .. "/albums/" .. id
 end
 
+--- The gallery's timeline, opened for collections without an album.
+---@return string
+function API:timelineUrl()
+  return self.baseUrl .. "/photos"
+end
+
 ---@param url string
 ---@return string
 local function normalizeUrl(url)

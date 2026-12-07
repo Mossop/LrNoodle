@@ -3,8 +3,9 @@
 A Lightroom Classic plugin supporting publishing photos to [Noodle Gallery](https://opennoodle.de/) and
 [Immich](https://immich.app/).
 
-Each publish collection becomes an album in the gallery. A photo is stored in the gallery once, no matter
-how many collections it is published in, and is added to the album for each of them.
+A publish collection can upload its photos to the gallery's timeline or also add them to an album of the
+same name. A photo is stored in the gallery once, no matter how many collections it is published in, and is
+added to the album of each collection that has one.
 
 ## Requirements
 
@@ -59,15 +60,19 @@ The API key can be given every permission, or limited to just the ones the plugi
 
 ## Publishing
 
-- **Collections and albums**: each publish collection publishes to an album with the same name. The album
-  is created the first time the collection is published. Renaming the collection renames the album.
+- **Collections and albums**: when you create a collection, tick **Add photos to an album in the gallery**
+  to publish to an album with the same name. Otherwise its photos are only uploaded. The default collection
+  of a new service has no album. You can't change this setting once the collection exists. The album is
+  created the first time the collection is published, and renaming the collection renames it. **Show in
+  Noodle Gallery** opens the album, or the gallery's timeline for a collection without one.
 - **Photos in several collections**: a photo is uploaded once and the same gallery asset is added to every
   album it is published to. Adding an already published photo to another collection just adds it to that
   album without uploading it again.
 - **Changed photos**: the gallery can't replace an asset's file, so a changed photo is uploaded as a new
   asset. Everything is copied over from the old asset (albums, favourites, shared links and so on, and on
   Noodle Gallery its shared spaces) and the old asset is permanently deleted. Copies of the photo in other
-  collections are marked to be republished so they pick up the new asset.
+  collections with an album are marked to be republished so the new asset is added to their albums. Copies
+  in collections without one use the new asset straight away.
 - **Leftover assets**: if a photo ended up with different assets in different collections, for example
   after publishing was interrupted, the extra ones are permanently deleted once the photo is republished.
   Their favourite, stack and shared links aren't carried over. They are kept if they are in a shared
@@ -87,14 +92,15 @@ The API key can be given every permission, or limited to just the ones the plugi
 
 ## Removing photos and collections
 
-- Removing a photo from a collection removes it from that collection's album.
-- Deleting a collection deletes its album.
+- Removing a photo from a collection removes it from that collection's album, if it has one.
+- Deleting a collection deletes its album, if it has one.
 
 A photo is only moved to the gallery's trash if nothing else is using it. It is kept if it is:
 
 - still in another published collection,
 - in an album that isn't published from Lightroom, or in a published album you added it to in the gallery
-  without it being in the matching collection,
+  without it being in the matching collection. A photo removed from a collection without an album is kept
+  if it is in any album,
 - in a shared space (Noodle Gallery only).
 
 If the plugin can't check, it keeps the photo rather than risk trashing something still in use.
@@ -111,6 +117,7 @@ gallery and fixes what it can:
   marked to be republished.
 - Each published album gets any of its collection's photos it is missing, and photos from Lightroom that
   aren't in its collection are removed. Photos added to the album in the gallery are left alone.
+  Collections without an album have no album to check, and their photos count as in use.
 - Assets uploaded by the service that no published photo uses any more are moved to the gallery's trash,
   unless they are in use as described above. They aren't permanently deleted, so if you run it against an
   older copy of your catalog, photos published from the newer one can be restored from the trash.

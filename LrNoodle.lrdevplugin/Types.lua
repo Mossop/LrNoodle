@@ -8,6 +8,11 @@
 ---opened. Services created before it was added have none until their settings are saved.
 ---@field apiKeyChanged number? When the API key was last edited, so that Lightroom enables saving the settings.
 
+---@class CollectionSettings Stored with each published collection.
+---@field publishToAlbum boolean? Whether the collection's photos are added to an album in the gallery. Chosen
+---when the collection is created and never changed. Anything but true, including no settings at all as for the
+---default collection, means the photos are only uploaded.
+
 ---@class UploadSource Recorded in the "LrNoodle" metadata of every uploaded asset.
 ---@field publishService string The `serviceId` of the publish service that uploaded the asset.
 ---@field photoUuid string The UUID of the Lightroom photo the asset was rendered from.

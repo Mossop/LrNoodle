@@ -84,6 +84,13 @@ Use mise tasks, not the tools directly: `mise r test`, `mise r stylua`, `mise r 
 
 ## Publishing design
 
+- A collection publishes to an album only if its `collectionSettings.publishToAlbum` is true
+  (`publishesToAlbum`). Otherwise, including when it has no settings as for the default collection, its
+  photos are only uploaded. A collection without an album never records a remote collection ID. Code that
+  works on albums goes by `getRemoteId()`, so it skips such collections without checking the setting.
+  These collections add published photos to `ServiceContents` but no albums, so the deletion rules below
+  apply unchanged: an asset used only by collections without an album has no allowed albums, and any album
+  or shared space keeps it.
 - A photo's asset ID is stored as the `LrPublishedPhoto` remote ID in each collection. There is no separate
   storage, so the existing asset for a photo is found by looking at its copies in the service's other
   collections.
@@ -105,7 +112,9 @@ Use mise tasks, not the tools directly: `mise r test`, `mise r stylua`, `mise r 
 - `publishAndRecord` protects everything from the upload until `recordPublishedPhotoId`. If anything fails,
   including exceptions and cancellation, an asset created by the upload is permanently deleted.
 - Only after the new ID is recorded does `finishPublish` queue the assets previously used for the photo for
-  deletion. It also queues updates pointing the other copies at the new asset and marking them edited. The
+  deletion. It also queues updates pointing the other copies at the new asset. Copies in collections with
+  an album are marked edited so the asset is added to their album. Copies in collections without one are
+  marked not edited, since they are then as republishing would leave them (`ServiceContents.withAlbum`). The
   queued assets are checked and deleted together by `cleanUp` once every photo is published, or once
   publishing ends if it is interrupted.
   - The replaced asset (only set when its details were copied to the uploaded or duplicate asset) is always
@@ -179,6 +188,11 @@ report the same version, so the version can't be used.
   settings comes from plain properties
   set by observers in `startDialog` (e.g. `includesPeople`), since a multi-key `bind` didn't work.
 - Published photo URLs are `<gallery>/photos/<assetId>`.
+- Whether a collection publishes to an album is chosen when it is created (`viewForCollectionSettings`
+  disables the checkbox when editing) and never changes. New collections and the default collection have no
+  album. A collection without an album records `<gallery>/photos` (the timeline) as its remote URL so Show
+  in Noodle Gallery opens it. Services created before the setting existed aren't supported. Don't add
+  migration for them.
 - Once a photo is in Lightroom, Lightroom owns its original. An asset recorded for a photo through a
   duplicate upload response, e.g. one uploaded by the gallery's mobile app, is given the service's
   `LrNoodle` metadata and treated exactly like a plugin-uploaded asset: it is restored from the trash,

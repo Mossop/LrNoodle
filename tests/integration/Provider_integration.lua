@@ -625,6 +625,105 @@ describe("Provider against a real server", function()
     end)
   end)
 
+  describe("collections without an album", function()
+    it("only upload, and trash the asset of a photo removed", function()
+      local published = catalog.newPublishedPhoto(catalog.newPhoto(1))
+      local collection = catalog.newCollection(1, "Photos", nil, { published }, {})
+      catalog.newService({ collection })
+
+      publish(collection.service, collection)
+      local id = published.remoteId
+
+      assert.is_string(id)
+      assert.is_nil(collection.remoteId)
+      assert.same({}, albumsFor(id))
+      assert.is_false(isTrashed(id))
+
+      removePhotos(collection, { published })
+
+      assert.are.equal(0, #collection.publishedPhotos)
+      assert.is_true(isTrashed(id))
+    end)
+
+    it("keep the asset of a photo removed that is in an album", function()
+      local published = catalog.newPublishedPhoto(catalog.newPhoto(1))
+      local collection = catalog.newCollection(1, "Photos", nil, { published }, {})
+      catalog.newService({ collection })
+
+      publish(collection.service, collection)
+      local id = published.remoteId
+      local album = ok(setup:createAlbum("Made in the gallery"))
+      ok(setup:addAssetsToAlbum(album.id, { id }))
+
+      removePhotos(collection, { published })
+
+      assert.same({ album.id }, albumsFor(id))
+      assert.is_false(isTrashed(id))
+    end)
+
+    it("share an asset with a collection with an album", function()
+      local photo = catalog.newPhoto(1)
+      local plain = catalog.newPublishedPhoto(photo)
+      local inAlbum = catalog.newPublishedPhoto(photo)
+      local plainCollection = catalog.newCollection(1, "Photos", nil, { plain }, {})
+      local albumCollection = catalog.newCollection(2, "Holiday", nil, { inAlbum })
+      local service = catalog.newService({ plainCollection, albumCollection })
+
+      publish(service, plainCollection)
+      local renditions = publish(service, albumCollection)
+
+      local oldId = plain.remoteId
+      assert.are.equal(oldId, inAlbum.remoteId)
+      assert.is_true(renditions[1].skipped)
+      assert.same({ albumCollection.remoteId }, albumsFor(oldId))
+
+      -- Republishing the album's copy leaves the other copy published.
+      catalog.editPhoto(service, photo)
+      publish(service, albumCollection)
+
+      local newId = inAlbum.remoteId
+      assert.are_not.equal(oldId, newId)
+      assert.are.equal(newId, plain.remoteId)
+      assert.is_false(plain.edited)
+      assert.same({ albumCollection.remoteId }, albumsFor(newId))
+      server.waitUntilDeleted(api, oldId)
+
+      -- Republishing the other copy marks the album's copy to be republished.
+      catalog.editPhoto(service, photo)
+      publish(service, plainCollection)
+
+      local latestId = plain.remoteId
+      assert.are_not.equal(newId, latestId)
+      assert.are.equal(latestId, inAlbum.remoteId)
+      assert.is_true(inAlbum.edited)
+      server.waitUntilDeleted(api, newId)
+
+      -- Removing the album's copy keeps the asset but takes it out of the album.
+      removePhotos(albumCollection, { inAlbum })
+
+      assert.same({}, albumsFor(latestId))
+      assert.is_false(isTrashed(latestId))
+    end)
+
+    it("trash assets used nowhere else when deleted", function()
+      local shared = catalog.newPhoto(1)
+      local orphan = catalog.newPublishedPhoto(catalog.newPhoto(2))
+      local kept = catalog.newPublishedPhoto(shared)
+      local collection = catalog.newCollection(1, "Photos", nil, { orphan, kept }, {})
+      local other = catalog.newCollection(2, "Other", nil, { catalog.newPublishedPhoto(shared) })
+      local service = catalog.newService({ collection, other })
+
+      publish(service, collection)
+      publish(service, other)
+
+      deleteCollection(service, collection)
+
+      assert.is_true(isTrashed(orphan.remoteId))
+      assert.is_false(isTrashed(kept.remoteId))
+      assert.same({ other.remoteId }, albumsFor(kept.remoteId))
+    end)
+  end)
+
   describe("removing photos", function()
     it("trashes the asset of a photo used nowhere else", function()
       local published = catalog.newPublishedPhoto(catalog.newPhoto(1))
@@ -809,6 +908,34 @@ describe("Provider against a real server", function()
       assert.is_true(isTrashed(forgotten.remoteId))
       assert.is_false(isTrashed(kept.remoteId))
       assert.same({ kept.remoteId }, albumAssets(collection.remoteId))
+    end)
+
+    it("keeps the assets of a collection without an album", function()
+      local plain = catalog.newPublishedPhoto(catalog.newPhoto(1))
+      local collection = catalog.newCollection(1, "Photos", nil, { plain }, {})
+      local service = newService({ collection })
+      publishTo(service, collection)
+      local handmade = ok(setup:createAlbum("Favourites")).id
+      ok(setup:addAssetsToAlbum(handmade, { plain.remoteId }))
+
+      assert.same({ trashed = 0, republish = 0 }, verify(service))
+      assert.is_false(isTrashed(plain.remoteId))
+      assert.is_false(plain.edited)
+      assert.same({ handmade }, albumsFor(plain.remoteId))
+    end)
+
+    it("trashes unused assets a collection without an album uploaded", function()
+      local kept = catalog.newPublishedPhoto(catalog.newPhoto(1))
+      local forgotten = catalog.newPublishedPhoto(catalog.newPhoto(2))
+      local collection = catalog.newCollection(1, "Photos", nil, { kept, forgotten }, {})
+      local service = newService({ collection })
+      publishTo(service, collection)
+
+      table.remove(collection.publishedPhotos, 2)
+
+      assert.same({ trashed = 1, republish = 0 }, verify(service))
+      assert.is_true(isTrashed(forgotten.remoteId))
+      assert.is_false(isTrashed(kept.remoteId))
     end)
 
     it("leaves assets uploaded some other way or by another service", function()
