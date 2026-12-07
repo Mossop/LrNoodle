@@ -435,6 +435,12 @@ function API:getAlbum(id)
   return self:request("GET", "/albums/" .. id)
 end
 
+--- The albums the user owns or that are shared with them.
+---@return Album[] | Error
+function API:getAlbums()
+  return self:request("GET", "/albums")
+end
+
 --- The albums that contain an asset.
 ---@param assetId string
 ---@return Album[] | Error

@@ -12,6 +12,10 @@
 ---@field publishToAlbum boolean? Whether the collection's photos are added to an album in the gallery. Chosen
 ---when the collection is created and never changed. Anything but true, including no settings at all as for the
 ---default collection, means the photos are only uploaded.
+---@field albumId string? The album chosen when the collection was created, or "new" to create one. Replaced by
+---the album's ID once it is linked to the collection.
+---@field newAlbumName string? The name for a new album.
+---@field albumName string? The linked album's name, used if the album has to be recreated.
 
 ---@class UploadSource Recorded in the "LrNoodle" metadata of every uploaded asset.
 ---@field publishService string The `serviceId` of the publish service that uploaded the asset.

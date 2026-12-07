@@ -132,6 +132,28 @@ describe("Provider against a real server", function()
     return sorted(ids)
   end
 
+  -- The IDs of the assets in an album.
+  ---@param albumId string
+  ---@return string[]
+  local function albumAssets(albumId)
+    local ids = {}
+    for _, asset in ipairs(ok(api:getAlbumAssets(albumId))) do
+      table.insert(ids, asset.id)
+    end
+    return sorted(ids)
+  end
+
+  -- Links a new collection to its album like Lightroom does when the
+  -- collection dialog is saved.
+  local function link(collection, collectionSettings)
+    collection.settings = collectionSettings
+    Provider.updateCollectionSettings(server.settings(), {
+      collectionSettings = collectionSettings,
+      publishedCollection = collection,
+      name = collection.name,
+    })
+  end
+
   ---@param assetId string
   ---@return boolean
   local function isTrashed(assetId)
@@ -788,8 +810,115 @@ describe("Provider against a real server", function()
     end)
   end)
 
+  describe("albums chosen for collections", function()
+    it("link a collection to an existing album", function()
+      local album = ok(setup:createAlbum("Chosen"))
+      local published = catalog.newPublishedPhoto(catalog.newPhoto(1))
+      local collection = catalog.newCollection(1, "Holiday", nil, { published })
+      local service = catalog.newService({ collection })
+
+      link(collection, { publishToAlbum = true, albumId = album.id, newAlbumName = "Holiday" })
+
+      assert.are.equal(album.id, collection.remoteId)
+      assert.same({ publishToAlbum = true, albumId = album.id, albumName = "Chosen" }, collection.settings)
+
+      publish(service, collection)
+
+      assert.same({ album.id }, albumsFor(published.remoteId))
+      assert.are.equal("Chosen", ok(api:getAlbum(album.id)).albumName)
+    end)
+
+    it("create a new album with the chosen name", function()
+      local collection = catalog.newCollection(1, "Holiday", nil, {})
+      catalog.newService({ collection })
+
+      link(collection, { publishToAlbum = true, albumId = "new", newAlbumName = "Trip" })
+
+      assert.is_string(collection.remoteId)
+      assert.are.equal("Trip", ok(api:getAlbum(collection.remoteId)).albumName)
+      assert.same({ publishToAlbum = true, albumId = collection.remoteId, albumName = "Trip" }, collection.settings)
+    end)
+
+    describe("shared by two collections", function()
+      local albumId, shared, first, firstOnly, second, secondOnly, firstCollection, secondCollection, service
+
+      before_each(function()
+        albumId = ok(setup:createAlbum("Shared")).id
+        local sharedPhoto = catalog.newPhoto(1)
+        first = catalog.newPublishedPhoto(sharedPhoto)
+        firstOnly = catalog.newPublishedPhoto(catalog.newPhoto(2))
+        second = catalog.newPublishedPhoto(sharedPhoto)
+        secondOnly = catalog.newPublishedPhoto(catalog.newPhoto(3))
+        firstCollection = catalog.newCollection(1, "First", nil, { first, firstOnly })
+        secondCollection = catalog.newCollection(2, "Second", nil, { second, secondOnly })
+        -- Each service gets its own ID so earlier tests' assets aren't its own.
+        service = catalog.newService(
+          { firstCollection, secondCollection },
+          publishSettings({ serviceId = Utils.generateUuid() })
+        )
+
+        link(firstCollection, { publishToAlbum = true, albumId = albumId })
+        link(secondCollection, { publishToAlbum = true, albumId = albumId })
+        publish(service, firstCollection, { settings = service.settings })
+        publish(service, secondCollection, { settings = service.settings })
+        shared = first.remoteId
+      end)
+
+      it("hold both collections' photos", function()
+        assert.are.equal(shared, second.remoteId)
+        assert.same(sorted({ shared, firstOnly.remoteId, secondOnly.remoteId }), albumAssets(albumId))
+      end)
+
+      it("keep a photo removed from one collection that the other still has", function()
+        local removed = firstOnly.remoteId
+        removePhotos(firstCollection, { first, firstOnly })
+
+        assert.same(sorted({ shared, secondOnly.remoteId }), albumAssets(albumId))
+        assert.is_false(isTrashed(shared))
+        assert.is_true(isTrashed(removed))
+      end)
+
+      it("are left alone by verifying", function()
+        local outcome
+        ProgressScope.new("Verify", 1, function(scope)
+          outcome = { pcall(Provider.verifyService, service, scope) }
+        end)
+
+        assert(outcome[1], "Verifying failed: " .. tostring(outcome[2]))
+        assert.same({ trashed = 0, republish = 0 }, outcome[2])
+        assert.same(sorted({ shared, firstOnly.remoteId, secondOnly.remoteId }), albumAssets(albumId))
+      end)
+
+      it("lose only the photos of a deleted collection that the other doesn't have", function()
+        deleteCollection(service, firstCollection)
+
+        assert.are.equal("Shared", ok(api:getAlbum(albumId)).albumName)
+        assert.same(sorted({ shared, secondOnly.remoteId }), albumAssets(albumId))
+        assert.is_true(isTrashed(firstOnly.remoteId))
+        assert.is_false(isTrashed(shared))
+      end)
+
+      it("are recreated with their name for both collections when deleted on the server", function()
+        ok(setup:deleteAlbum(albumId))
+
+        local added = catalog.newPublishedPhoto(catalog.newPhoto(4))
+        table.insert(firstCollection.publishedPhotos, added)
+        publish(service, firstCollection, { settings = service.settings })
+
+        local newAlbum = firstCollection.remoteId
+        assert.are_not.equal(albumId, newAlbum)
+        assert.are.equal(newAlbum, secondCollection.remoteId)
+        assert.are.equal("Shared", ok(api:getAlbum(newAlbum)).albumName)
+        assert.same(
+          sorted({ shared, firstOnly.remoteId, secondOnly.remoteId, added.remoteId }),
+          albumAssets(newAlbum)
+        )
+      end)
+    end)
+  end)
+
   describe("deleting collections", function()
-    it("deletes the album and trashes assets used nowhere else", function()
+    it("keeps the album, removing its assets, and trashes assets used nowhere else", function()
       local shared = catalog.newPhoto(1)
       local orphan = catalog.newPublishedPhoto(catalog.newPhoto(2))
       local kept = catalog.newPublishedPhoto(shared)
@@ -803,7 +932,8 @@ describe("Provider against a real server", function()
 
       deleteCollection(service, collection)
 
-      assert.are.equal("notFound", Utils.error(api:getAlbum(albumId)).code)
+      ok(api:getAlbum(albumId))
+      assert.same({}, albumAssets(albumId))
       assert.is_true(isTrashed(orphan.remoteId))
       assert.is_false(isTrashed(kept.remoteId))
       assert.same({ other.remoteId }, albumsFor(kept.remoteId))
@@ -861,17 +991,6 @@ describe("Provider against a real server", function()
       end)
       assert(outcome[1], "Verifying failed: " .. tostring(outcome[2]))
       return outcome[2]
-    end
-
-    -- The IDs of the assets in an album.
-    ---@param albumId string
-    ---@return string[]
-    local function albumAssets(albumId)
-      local ids = {}
-      for _, asset in ipairs(ok(api:getAlbumAssets(albumId))) do
-        table.insert(ids, asset.id)
-      end
-      return sorted(ids)
     end
 
     -- Uploads a photo some other way, e.g. from a phone.

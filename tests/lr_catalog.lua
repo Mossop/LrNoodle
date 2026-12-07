@@ -96,6 +96,18 @@ function M.newCollection(id, name, remoteId, publishedPhotos, settings)
   function collection:getRemoteId()
     return self.remoteId
   end
+  function collection:setRemoteId(newId)
+    assert(lr.catalog.hasWriteAccess, "setRemoteId needs write access")
+    self.remoteId = newId
+  end
+  function collection:setRemoteUrl(url)
+    assert(lr.catalog.hasWriteAccess, "setRemoteUrl needs write access")
+    self.remoteUrl = url
+  end
+  function collection:setCollectionSettings(newSettings)
+    assert(lr.catalog.hasWriteAccess, "setCollectionSettings needs write access")
+    self.settings = newSettings
+  end
   function collection:getPublishedPhotos()
     return self.publishedPhotos
   end

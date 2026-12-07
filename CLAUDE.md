@@ -129,8 +129,18 @@ Use mise tasks, not the tools directly: `mise r test`, `mise r stylua`, `mise r 
   - The replaced asset could also be another photo's asset; that case is accepted and not handled.
 - Catalog updates are batched and applied in one write transaction when publishing ends, even if it is
   interrupted.
-- A deleted album is recreated empty, then the collection's unedited assets are added in bulk. Photos
-  whose assets are rejected are marked edited.
+- A collection's album is chosen in `viewForCollectionSettings` when it is created: an existing album or a
+  new one. `updateCollectionSettings` creates or checks it and links it by setting the collection's remote
+  ID and saving `albumName` in its settings. If that fails `ensureAlbum` links or creates it on publish.
+  The collection's name has nothing to do with the album, so renaming doesn't touch it.
+- Several collections can be linked to one album (`linkedCollections`, by remote ID). Code that changes an
+  album's contents goes by every collection linked to it: removing photos and deleting a collection leave
+  assets that another linked collection uses (`withoutAssetsInLinkedCollections`), and verify checks each
+  album once against all of its collections.
+- A deleted album is recreated empty with its saved `albumName`, every collection linked to the old album is
+  linked to the new one, then all of their unedited assets are added in bulk. Photos whose assets are
+  rejected are marked edited.
+- Deleting a collection never deletes its album. It only removes the collection's assets from it.
 - Removing photos or deleting a collection moves assets to the trash only if no other photo in any
   collection of the service still uses them, and `withoutAssetsUsedElsewhere` finds them in no shared space
   and no album other than the collection's own. If those checks fail the assets are kept.
@@ -188,8 +198,10 @@ report the same version, so the version can't be used.
   settings comes from plain properties
   set by observers in `startDialog` (e.g. `includesPeople`), since a multi-key `bind` didn't work.
 - Published photo URLs are `<gallery>/photos/<assetId>`.
-- Whether a collection publishes to an album is chosen when it is created (`viewForCollectionSettings`
-  disables the checkbox when editing) and never changes. New collections and the default collection have no
+- Whether a collection publishes to an album, and which album, is chosen when it is created
+  (`viewForCollectionSettings` only shows the album when editing) and never changes. The album popup's items
+  live in a property table that a task keeps alive until `endDialogForCollectionSettings`, since the
+  dialog callbacks have no function context. This is untested in Lightroom. New collections and the default collection have no
   album. A collection without an album records `<gallery>/photos` (the timeline) as its remote URL so Show
   in Noodle Gallery opens it. Services created before the setting existed aren't supported. Don't add
   migration for them.

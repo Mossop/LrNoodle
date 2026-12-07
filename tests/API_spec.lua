@@ -84,6 +84,8 @@ describe("API", function()
       api:getAsset("a")
       lr.respondJson(200, { id = "album" })
       api:getAlbum("album")
+      lr.respondJson(200, { { id = "album" } })
+      api:getAlbums()
       lr.respond({ status = 204 })
       api:restoreAssets({ "a" })
       lr.respond({ status = 204 })
@@ -102,6 +104,7 @@ describe("API", function()
         "PUT https://gallery.example.com/api/assets/copy",
         "GET https://gallery.example.com/api/assets/a",
         "GET https://gallery.example.com/api/albums/album",
+        "GET https://gallery.example.com/api/albums",
         "POST https://gallery.example.com/api/trash/restore/assets",
         "DELETE https://gallery.example.com/api/assets",
       }, calls)
@@ -111,8 +114,8 @@ describe("API", function()
       assert.are.same({ ids = { "a" } }, body(3))
       assert.are.same({ ids = { "a", "b" }, force = false }, body(4))
       assert.are.same({ sourceId = "a", targetId = "b", sidecar = false }, body(5))
-      assert.are.same({ ids = { "a" } }, body(8))
-      assert.are.same({ ids = { "a" }, force = true }, body(9))
+      assert.are.same({ ids = { "a" } }, body(9))
+      assert.are.same({ ids = { "a" }, force = true }, body(10))
     end)
 
     it("uploads assets as multipart", function()

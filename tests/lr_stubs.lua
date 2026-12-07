@@ -18,6 +18,7 @@ M.CANCELED = setmetatable({}, {
 ---@type table<string, table>
 M.modules = {
   LrApplication = {},
+  LrBinding = {},
   LrColor = {},
   LrDate = {},
   LrDialogs = {},
@@ -139,6 +140,39 @@ function M.newProgressScope(params)
   return scope
 end
 
+-- A stand-in for an LrObservableTable. Observers are called as
+-- observer(table, key, value) when a key's value changes.
+---@param values table?
+function M.newObservableTable(values)
+  local data = {}
+  local observers = {}
+  local observable = {}
+
+  function observable:addObserver(key, observer)
+    observers[key] = observers[key] or {}
+    table.insert(observers[key], observer)
+  end
+
+  setmetatable(observable, {
+    __index = data,
+    __newindex = function(_, key, value)
+      local old = data[key]
+      data[key] = value
+      if old ~= value then
+        for _, observer in ipairs(observers[key] or {}) do
+          observer(observable, key, value)
+        end
+      end
+    end,
+  })
+
+  for key, value in pairs(values or {}) do
+    data[key] = value
+  end
+
+  return observable
+end
+
 -- Everything logged through LrLogger at the given level.
 ---@param level string
 function M.logsAt(level)
@@ -223,6 +257,11 @@ function M.reset()
     canYield = false,
     yields = 0,
     currentTime = 0,
+    -- Called by LrTasks.sleep. Tasks that sleep until something happens loop
+    -- forever unless this makes it happen.
+    onSleep = function()
+      error("Unexpected LrTasks.sleep")
+    end,
   }
 
   -- Every message shown with LrDialogs.message: { message, info, style }
@@ -406,6 +445,13 @@ function M.reset()
   end
   modules.LrTasks.yield = function()
     M.state.yields = M.state.yields + 1
+  end
+  modules.LrTasks.sleep = function(seconds)
+    M.state.onSleep(seconds)
+  end
+
+  modules.LrBinding.makePropertyTable = function()
+    return M.newObservableTable()
   end
 end
 

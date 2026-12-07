@@ -319,12 +319,16 @@ describe("Provider", function()
       end,
     })
 
-    local function findCheckbox(view)
-      if view.kind == "checkbox" then
+    -- The first view of the given kind.
+    local function find(view, kind)
+      if type(view) ~= "table" then
+        return nil
+      end
+      if view.kind == kind then
         return view
       end
       for _, child in ipairs(view) do
-        local found = findCheckbox(child)
+        local found = find(child, kind)
         if found then
           return found
         end
@@ -332,60 +336,199 @@ describe("Provider", function()
       return nil
     end
 
-    it("lets the album be chosen when creating a collection, starting without one", function()
-      local collectionSettings = {}
-      local view = Provider.viewForCollectionSettings(f, settings, { collectionSettings = collectionSettings })
+    -- Every static text's title.
+    local function texts(view, result)
+      result = result or {}
+      if type(view) ~= "table" then
+        return result
+      end
+      if view.kind == "static_text" then
+        table.insert(result, view.title)
+      end
+      for _, child in ipairs(view) do
+        texts(child, result)
+      end
+      return result
+    end
 
-      assert.is_false(collectionSettings.publishToAlbum)
-      assert.are.equal(collectionSettings, view.bind_to_object)
-      local checkbox = assert(findCheckbox(view))
-      assert.are.same({ bind = "publishToAlbum" }, checkbox.value)
-      assert.is_true(checkbox.enabled)
+    describe("when creating a collection", function()
+      local collectionSettings, info, sleeps
+
+      before_each(function()
+        collectionSettings = lr.newObservableTable({ LR_liveName = "Holiday" })
+        info = { collectionSettings = collectionSettings }
+        sleeps = 0
+        -- The task keeping the albums alive sleeps until the dialog ends.
+        lr.state.onSleep = function()
+          sleeps = sleeps + 1
+          Provider.endDialogForCollectionSettings(settings, info)
+        end
+      end)
+
+      -- Opens the dialog and returns the view and the album popup's
+      -- property table.
+      local function open()
+        local view = Provider.viewForCollectionSettings(f, settings, info)
+        local popup = assert(find(view, "popup_menu"))
+        return view, popup.items.bind.bind_to_object, popup
+      end
+
+      it("starts without an album, offering the server's albums or a new one named after the collection", function()
+        lr.respondJson(200, {
+          { id = "b", albumName = "beach" },
+          { id = "a", albumName = "Alps" },
+        })
+
+        local view, albums, popup = open()
+
+        assert.are.same({ "GET /albums" }, calls())
+        assert.is_false(collectionSettings.publishToAlbum)
+        assert.are.equal("new", collectionSettings.albumId)
+        assert.are.equal("Holiday", collectionSettings.newAlbumName)
+        assert.are.equal(collectionSettings, view.bind_to_object)
+        assert.are.same({ bind = "publishToAlbum" }, find(view, "checkbox").value)
+        assert.are.same({ bind = "albumId" }, popup.value)
+        assert.are.same({
+          { title = "Create a new album", value = "new" },
+          { title = "Alps", value = "a" },
+          { title = "beach", value = "b" },
+        }, albums.items)
+        assert.are.equal("", albums.status)
+        assert.is_true(collectionSettings.LR_canSaveCollection)
+        assert.are.equal(1, sleeps)
+      end)
+
+      it("shows a failure to load the albums but still allows a new one", function()
+        lr.respond({ status = 500 })
+
+        local _, albums = open()
+
+        assert.are.same({ { title = "Create a new album", value = "new" } }, albums.items)
+        assert.are.equal("The gallery returned an error: 500", albums.status)
+        collectionSettings.publishToAlbum = true
+        assert.is_true(collectionSettings.LR_canSaveCollection)
+      end)
+
+      it("can only be saved once an album is chosen", function()
+        lr.respondJson(200, { { id = "a", albumName = "Alps" } })
+        open()
+
+        collectionSettings.publishToAlbum = true
+        assert.is_true(collectionSettings.LR_canSaveCollection)
+        collectionSettings.newAlbumName = "  "
+        assert.is_false(collectionSettings.LR_canSaveCollection)
+        collectionSettings.albumId = "a"
+        assert.is_true(collectionSettings.LR_canSaveCollection)
+        collectionSettings.albumId = ""
+        assert.is_false(collectionSettings.LR_canSaveCollection)
+        collectionSettings.publishToAlbum = false
+        assert.is_true(collectionSettings.LR_canSaveCollection)
+      end)
+
+      it("names a new album after the collection until the name is edited", function()
+        lr.respondJson(200, {})
+        open()
+
+        collectionSettings.LR_liveName = "Trip"
+        assert.are.equal("Trip", collectionSettings.newAlbumName)
+        collectionSettings.newAlbumName = "Custom"
+        collectionSettings.LR_liveName = "Other"
+        assert.are.equal("Custom", collectionSettings.newAlbumName)
+      end)
+
+      it("keeps the albums' task running until the dialog ends", function()
+        lr.respondJson(200, {})
+        lr.state.onSleep = function()
+          sleeps = sleeps + 1
+          if sleeps == 3 then
+            Provider.endDialogForCollectionSettings(settings, info)
+          end
+        end
+
+        open()
+
+        assert.are.equal(3, sleeps)
+      end)
     end)
 
     it("doesn't let the album be changed when editing a collection", function()
-      local collectionSettings = { publishToAlbum = true }
+      local collectionSettings = { publishToAlbum = true, albumId = "album", albumName = "Holiday" }
       local view = Provider.viewForCollectionSettings(f, settings, {
         collectionSettings = collectionSettings,
         publishedCollection = newCollection(10, "Holiday", "album"),
       })
 
       assert.is_true(collectionSettings.publishToAlbum)
-      assert.is_false(assert(findCheckbox(view)).enabled)
+      assert.is_false(assert(find(view, "checkbox")).enabled)
+      assert.is_nil(find(view, "popup_menu"))
+      assert.are.same({ "Album: Holiday", "This can't be changed once the collection is created." }, texts(view))
+      assert.are.equal(0, #lr.http.requests)
     end)
   end)
 
-  describe("renamePublishedCollection", function()
-    it("renames the album", function()
-      lr.respondJson(200, { id = "album", albumName = "New" })
+  describe("updateCollectionSettings", function()
+    local collection
 
-      Provider.renamePublishedCollection(settings, { remoteId = "album", name = "New" })
-
-      local request = lr.http.requests[1]
-      assert.are.equal("PATCH", request.method)
-      assert.are.equal("https://gallery.example.com/api/albums/album", request.url)
-      assert.are.same({ albumName = "New" }, json.decode(request.body))
+    before_each(function()
+      collection = newCollection(10, "Holiday", nil, {}, {})
     end)
 
-    it("does nothing when there is no album yet", function()
-      Provider.renamePublishedCollection(settings, { name = "New" })
+    local function update(collectionSettings)
+      Provider.updateCollectionSettings(settings, {
+        collectionSettings = collectionSettings,
+        publishedCollection = collection,
+        name = "Holiday",
+      })
+    end
+
+    it("creates a new album and links the collection to it", function()
+      lr.respondJson(201, { id = "album", albumName = "Trip" })
+
+      update({ publishToAlbum = true, albumId = "new", newAlbumName = "Trip" })
+
+      assert.are.same({ "POST /albums" }, calls())
+      assert.are.same({ albumName = "Trip" }, requestBody(1))
+      assert.are.equal("album", collection.remoteId)
+      assert.are.equal("https://gallery.example.com/albums/album", collection.remoteUrl)
+      assert.are.same({ publishToAlbum = true, albumId = "album", albumName = "Trip" }, collection.settings)
+      assert.are.same({ "Link Album" }, lr.catalog.writeActions)
+    end)
+
+    it("links the collection to an existing album", function()
+      lr.respondJson(200, { id = "existing", albumName = "Alps" })
+
+      update({ publishToAlbum = true, albumId = "existing", newAlbumName = "Holiday" })
+
+      assert.are.same({ "GET /albums/existing" }, calls())
+      assert.are.equal("existing", collection.remoteId)
+      assert.are.same({ publishToAlbum = true, albumId = "existing", albumName = "Alps" }, collection.settings)
+    end)
+
+    it("does nothing for a collection without an album", function()
+      update({ publishToAlbum = false, albumId = "new", newAlbumName = "Holiday" })
+
       assert.are.equal(0, #lr.http.requests)
+      assert.is_nil(collection.remoteId)
     end)
 
-    it("ignores an album missing from the server", function()
-      lr.respond({ status = 404 })
+    it("does nothing for a collection already linked to its album", function()
+      collection.remoteId = "album"
 
-      Provider.renamePublishedCollection(settings, { remoteId = "album", name = "New" })
+      update({ publishToAlbum = true, albumId = "album", albumName = "Holiday" })
 
-      assert.are.equal(1, #lr.http.requests)
+      assert.are.equal(0, #lr.http.requests)
+      assert.are.same({}, lr.catalog.writeActions)
     end)
 
-    it("throws on failure so Lightroom reverts", function()
+    it("leaves linking to publishing when it fails", function()
       lr.respond({ status = 500 })
 
-      assert.has_error(function()
-        Provider.renamePublishedCollection(settings, { remoteId = "album", name = "New" })
-      end, "The gallery returned an error: 500")
+      update({ publishToAlbum = true, albumId = "existing" })
+
+      assert.is_nil(collection.remoteId)
+      assert.are.same({}, collection.settings)
+      assert.are.same({}, lr.catalog.writeActions)
+      assert.is_truthy(lr.logged("so it will be linked when published"))
     end)
   end)
 
@@ -739,6 +882,75 @@ describe("Provider", function()
       assert.are.same({ albumName = "Holiday" }, requestBody(1))
     end)
 
+    it("links the chosen album if linking it when the collection was created failed", function()
+      local collection = newCollection(10, "Holiday", nil, {}, { publishToAlbum = true, albumId = "chosen" })
+      local exportContext = newExportContext(newService({ collection }), collection, { newRendition(newPhoto(1), nil) })
+
+      lr.respondJson(200, { id = "chosen", albumName = "Alps" })
+      lr.respondJson(201, { id = "asset", status = "created" })
+      lr.respondJson(200, { { id = "asset", success = true } })
+
+      publish(exportContext)
+
+      assert.are.same({ "GET /albums/chosen", "MULTIPART /assets", "PUT /albums/chosen/assets" }, calls())
+      assert.are.equal("chosen", exportContext.exportSession.remoteCollectionId)
+      assert.are.equal("https://gallery.example.com/albums/chosen", exportContext.exportSession.remoteCollectionUrl)
+    end)
+
+    it("creates the chosen new album if creating it when the collection was created failed", function()
+      local collection =
+        newCollection(10, "Holiday", nil, {}, { publishToAlbum = true, albumId = "new", newAlbumName = "Trip" })
+      local exportContext = newExportContext(newService({ collection }), collection, { newRendition(newPhoto(1), nil) })
+
+      lr.respondJson(201, { id = "album", albumName = "Trip" })
+      lr.respondJson(201, { id = "asset", status = "created" })
+      lr.respondJson(200, { { id = "asset", success = true } })
+
+      publish(exportContext)
+
+      assert.are.same({ "POST /albums", "MULTIPART /assets", "PUT /albums/album/assets" }, calls())
+      assert.are.same({ albumName = "Trip" }, requestBody(1))
+      assert.are.equal("album", exportContext.exportSession.remoteCollectionId)
+    end)
+
+    it("recreates a missing album with its saved name for every collection linked to it", function()
+      local collection = newCollection(
+        10,
+        "Holiday",
+        "gone",
+        { newPublishedPhoto(newPhoto(2), "mine", false) },
+        { publishToAlbum = true, albumId = "gone", albumName = "Alps" }
+      )
+      local edited = newPublishedPhoto(newPhoto(4), "edited", true)
+      local sibling = newCollection(11, "Trip", "gone", { newPublishedPhoto(newPhoto(3), "theirs", false), edited })
+      local unrelated = newCollection(12, "Other", "otherAlbum", { newPublishedPhoto(newPhoto(5), "other", false) })
+      local service = newService({ collection, sibling, unrelated })
+      local exportContext = newExportContext(service, collection, { newRendition(newPhoto(1), nil) })
+
+      lr.respond({ status = 404 })
+      lr.respondJson(201, { id = "album", albumName = "Alps" })
+      lr.respondJson(200, { { id = "mine", success = true }, { id = "theirs", success = true } })
+      lr.respondJson(201, { id = "asset", status = "created" })
+      lr.respondJson(200, { { id = "asset", success = true } })
+
+      publish(exportContext)
+
+      assert.are.same({
+        "GET /albums/gone",
+        "POST /albums",
+        "PUT /albums/album/assets",
+        "MULTIPART /assets",
+        "PUT /albums/album/assets",
+      }, calls())
+      assert.are.same({ albumName = "Alps" }, requestBody(2))
+      assert.are.same({ ids = { "mine", "theirs" } }, requestBody(3))
+      assert.are.equal("album", exportContext.exportSession.remoteCollectionId)
+      assert.are.equal("album", sibling.remoteId)
+      assert.are.equal("https://gallery.example.com/albums/album", sibling.remoteUrl)
+      assert.are.equal("otherAlbum", unrelated.remoteId)
+      assert.are.same({ "Link Recreated Album" }, lr.catalog.writeActions)
+    end)
+
     it("reuses an unedited asset from another collection without uploading", function()
       local photo = newPhoto(1)
       local other = newCollection(11, "Other", "otherAlbum", { newPublishedPhoto(photo, "asset", false) })
@@ -1056,7 +1268,7 @@ describe("Provider", function()
 
         assert.are.equal("GET /albums?assetId=stray", calls()[6])
         assert.are.equal(6, #lr.http.requests)
-        assert.is_truthy(lr.logged("which is in album First but not in its collection First"))
+        assert.is_truthy(lr.logged("which is in album First but not in its collections First"))
       end)
     end)
 
@@ -1120,7 +1332,7 @@ describe("Provider", function()
 
         assert.are.equal("GET /albums?assetId=stray", calls()[6])
         assert.are.equal(6, #lr.http.requests)
-        assert.is_truthy(lr.logged("which is in album First but not in its collection First"))
+        assert.is_truthy(lr.logged("which is in album First but not in its collections First"))
       end)
     end)
 
@@ -1992,6 +2204,30 @@ describe("Provider", function()
       assert.are.same({ "sharedAsset", "orphanAsset" }, deleted)
     end)
 
+    it("leaves assets in the album that another collection linked to it uses", function()
+      local sibling = newCollection(12, "Trip", "album", { newPublishedPhoto(shared, "sharedAsset") })
+      newService({ collection, other, sibling })
+
+      lr.respondJson(200, { { id = "orphanAsset", success = true } })
+      noSpaces()
+      lr.respondJson(200, {})
+      lr.respond({ status = 204 })
+
+      Provider.deletePhotosFromPublishedCollection(settings, { "sharedAsset", "orphanAsset" }, function() end, 10)
+
+      assert.are.same({ ids = { "orphanAsset" } }, requestBody(1))
+      assert.are.same({ ids = { "orphanAsset" }, force = false }, requestBody(4))
+    end)
+
+    it("doesn't touch the album when another collection linked to it uses every asset", function()
+      local sibling = newCollection(12, "Trip", "album", { newPublishedPhoto(shared, "sharedAsset") })
+      newService({ collection, other, sibling })
+
+      Provider.deletePhotosFromPublishedCollection(settings, { "sharedAsset" }, function() end, 10)
+
+      assert.are.equal(0, #lr.http.requests)
+    end)
+
     describe("keeps assets in use outside Lightroom", function()
       local function remove()
         local deleted = {}
@@ -2222,7 +2458,7 @@ describe("Provider", function()
 
       assert.are.same({ "sharedAsset", "orphanAsset" }, remove())
       assert.are.same({ "POST /assets/spaces", "GET /albums?assetId=orphanAsset" }, calls())
-      assert.is_truthy(lr.logged("which is in album Other but not in its collection Other"))
+      assert.is_truthy(lr.logged("which is in album Other but not in its collections Other"))
     end)
 
     it("trashes unused assets when the collection is deleted", function()
@@ -2263,8 +2499,8 @@ describe("Provider", function()
       }
     end
 
-    it("deletes the album and then orphaned assets", function()
-      lr.respond({ status = 204 })
+    it("removes its assets from the album, keeping the album, and then deletes orphaned assets", function()
+      lr.respondJson(200, { { id = "sharedAsset", success = true }, { id = "orphanAsset", success = true } })
       noSpaces()
       lr.respondJson(200, {})
       lr.respond({ status = 204 })
@@ -2272,31 +2508,51 @@ describe("Provider", function()
       Provider.deletePublishedCollection(settings, info())
 
       assert.are.same({
-        "DELETE /albums/album",
+        "DELETE /albums/album/assets",
         "POST /assets/spaces",
         "GET /albums?assetId=orphanAsset",
         "DELETE /assets",
       }, calls())
+      assert.are.same({ ids = { "sharedAsset", "orphanAsset" } }, requestBody(1))
       assert.are.same({ ids = { "orphanAsset" }, force = false }, requestBody(4))
     end)
 
     it("keeps assets that are also in another album", function()
-      lr.respond({ status = 204 })
+      lr.respondJson(200, { { id = "sharedAsset", success = true }, { id = "orphanAsset", success = true } })
       noSpaces()
       lr.respondJson(200, { { id = "handmade", albumName = "Favourites" } })
 
       Provider.deletePublishedCollection(settings, info())
 
-      assert.are.same({ "DELETE /albums/album", "POST /assets/spaces", "GET /albums?assetId=orphanAsset" }, calls())
+      assert.are.same(
+        { "DELETE /albums/album/assets", "POST /assets/spaces", "GET /albums?assetId=orphanAsset" },
+        calls()
+      )
     end)
 
-    it("only deletes the album when every asset is shared", function()
-      lr.respond({ status = 204 })
+    it("only removes the assets from the album when every asset is shared", function()
+      lr.respondJson(200, { { id = "sharedAsset", success = true } })
 
       collection.publishedPhotos = { newPublishedPhoto(newPhoto(1), "sharedAsset") }
       Provider.deletePublishedCollection(settings, info())
 
-      assert.are.same({ "DELETE /albums/album" }, calls())
+      assert.are.same({ "DELETE /albums/album/assets" }, calls())
+    end)
+
+    it("leaves the assets another collection linked to the album uses", function()
+      local sibling = newCollection(12, "Trip", "album", { newPublishedPhoto(newPhoto(1), "sharedAsset") })
+      service = newService({ collection, other, sibling })
+
+      lr.respondJson(200, { { id = "orphanAsset", success = true } })
+      noSpaces()
+      lr.respondJson(200, {})
+      lr.respond({ status = 204 })
+
+      Provider.deletePublishedCollection(settings, info())
+
+      assert.are.same({ ids = { "orphanAsset" } }, requestBody(1))
+      assert.are.same({ ids = { "orphanAsset" }, force = false }, requestBody(4))
+      assert.is_truthy(lr.logged("Keeping asset sharedAsset in album album since it is used by collection Trip"))
     end)
 
     it("does nothing for a collection that was never published", function()
@@ -2489,6 +2745,49 @@ describe("Provider", function()
       }, calls())
       assert.are.same({ ids = { "asset" } }, requestBody(4))
       assert.are.same({ ids = { "otherAsset" } }, requestBody(5))
+    end)
+
+    it("checks an album shared by several collections once, against all of them", function()
+      local sibling = newCollection(12, "Trip", "album", {
+        newPublishedPhoto(newPhoto(3), "siblingAsset"),
+        newPublishedPhoto(newPhoto(4), "missingAsset"),
+      })
+      service = newService({ collection, sibling, other }, settings)
+
+      found("asset", "otherAsset", "siblingAsset", "missingAsset", "manual")
+      lr.respondJson(200, {})
+      albumExists()
+      found("asset", "siblingAsset", "manual")
+      lr.respondJson(200, { { id = "missingAsset", success = true } })
+      albumExists()
+      found("otherAsset")
+
+      assert.are.same({ trashed = 0, republish = 0 }, verify())
+      assert.are.same({
+        "POST /search/metadata",
+        "GET /assets/manual/metadata",
+        "GET /albums/album",
+        "POST /search/metadata",
+        "PUT /albums/album/assets",
+        "GET /albums/otherAlbum",
+        "POST /search/metadata",
+      }, calls())
+      assert.are.same({ ids = { "missingAsset" } }, requestBody(5))
+    end)
+
+    it("republishes the photos of every collection linked to an album that no longer exists", function()
+      local sibling = newCollection(12, "Trip", "album", { newPublishedPhoto(newPhoto(3), "siblingAsset") })
+      service = newService({ collection, sibling, other }, settings)
+
+      found("asset", "otherAsset", "siblingAsset")
+      lr.respond({ status = 404 })
+      albumExists()
+      found("otherAsset")
+
+      assert.are.same({ trashed = 0, republish = 2 }, verify())
+      assert.is_true(collection.publishedPhotos[1].edited)
+      assert.is_true(sibling.publishedPhotos[1].edited)
+      assert.is_false(other.publishedPhotos[1].edited)
     end)
 
     it("republishes a photo whose asset an album rejects", function()

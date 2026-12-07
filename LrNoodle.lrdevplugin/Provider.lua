@@ -1,4 +1,5 @@
 local LrApplication = import("LrApplication")
+local LrBinding = import("LrBinding")
 local LrDate = import("LrDate")
 local LrExportSettings = import("LrExportSettings")
 local LrErrors = import("LrErrors")
@@ -7,6 +8,7 @@ local LrFunctionContext = import("LrFunctionContext")
 local LrView = import("LrView")
 local LrColor = import("LrColor")
 local LrPathUtils = import("LrPathUtils")
+local LrTasks = import("LrTasks")
 
 local API = require("API")
 local json = require("json")
@@ -64,13 +66,19 @@ function Provider.getCollectionBehaviorInfo(publishSettings) -- luacheck: ignore
   }
 end
 
+--- The settings stored with the collection.
+---@param collection LrPublishedCollection
+---@return CollectionSettings
+local function collectionSettings(collection)
+  return collection:getCollectionInfoSummary().collectionSettings or {}
+end
+
 --- Whether the collection's photos are added to an album in the gallery. A
 --- collection without an album never records a remote ID.
 ---@param collection LrPublishedCollection
 ---@return boolean
 local function publishesToAlbum(collection)
-  local settings = collection:getCollectionInfoSummary().collectionSettings or {} --[[@as CollectionSettings]]
-  return settings.publishToAlbum == true
+  return collectionSettings(collection).publishToAlbum == true
 end
 
 --- Treats an album that no longer exists on the server as success.
@@ -86,19 +94,53 @@ local function ignoreMissingAlbum(result)
   return result
 end
 
----@param publishSettings PublishSettings
----@param info table
-function Provider.renamePublishedCollection(publishSettings, info)
-  if not info.remoteId then
-    return
+--- The service's collections linked to the album.
+---@param publishService LrPublishService
+---@param albumId string
+---@return LrPublishedCollection[]
+local function linkedCollections(publishService, albumId)
+  ---@type LrPublishedCollection[]
+  local linked = {}
+  for _, collection in ipairs(Utils.listCollections(publishService)) do
+    local remoteId = collection:getRemoteId()
+    if remoteId and tostring(remoteId) == albumId then
+      table.insert(linked, collection)
+    end
+  end
+  return linked
+end
+
+--- Leaves out the assets that published photos in the album's other linked
+--- collections still use, so they stay in the album.
+---@param publishService LrPublishService
+---@param collection LrPublishedCollection
+---@param albumId string
+---@param assetIds string[]
+---@return string[]
+local function withoutAssetsInLinkedCollections(publishService, collection, albumId, assetIds)
+  ---@type { [string]: string }
+  local usedBy = {}
+  for _, other in ipairs(linkedCollections(publishService, albumId)) do
+    if other.localIdentifier ~= collection.localIdentifier then
+      for _, published in ipairs(other:getPublishedPhotos()) do
+        local remoteId = published:getRemoteId()
+        if remoteId then
+          usedBy[tostring(remoteId)] = other:getName()
+        end
+      end
+    end
   end
 
-  local api = API.new(publishSettings)
-  logger:debug("Renaming album", info.remoteId, "to", info.name)
-  local result = ignoreMissingAlbum(api:renameAlbum(tostring(info.remoteId), info.name))
-  if Utils.isError(result) then
-    error(Utils.errorString(result))
+  ---@type string[]
+  local result = {}
+  for _, id in ipairs(assetIds) do
+    if usedBy[id] then
+      logger:debug("Keeping asset", id, "in album", albumId, "since it is used by collection", usedBy[id])
+    else
+      table.insert(result, id)
+    end
   end
+  return result
 end
 
 ------------------------ Publishing
@@ -140,27 +182,29 @@ local function applyUpdates(updates)
   end)
 end
 
---- Adds the collection's unedited published photos to a recreated album. Any
+--- Adds the collections' unedited published photos to a recreated album. Any
 --- the server rejects are marked as edited so they will be republished.
 ---@param api API
 ---@param albumId string
----@param collection LrPublishedCollection
+---@param collections LrPublishedCollection[] The collections linked to the album.
 ---@param updates PublishedPhotoUpdate[]
-local function restoreAlbumContents(api, albumId, collection, updates)
+local function restoreAlbumContents(api, albumId, collections, updates)
   ---@type { [string]: LrPublishedPhoto[] }
   local byAsset = {}
   ---@type string[]
   local assetIds = {}
 
-  for _, published in ipairs(collection:getPublishedPhotos()) do
-    local remoteId = published:getRemoteId()
-    if remoteId and not published:getEditedFlag() then
-      local id = tostring(remoteId)
-      if not byAsset[id] then
-        byAsset[id] = {}
-        table.insert(assetIds, id)
+  for _, collection in ipairs(collections) do
+    for _, published in ipairs(collection:getPublishedPhotos()) do
+      local remoteId = published:getRemoteId()
+      if remoteId and not published:getEditedFlag() then
+        local id = tostring(remoteId)
+        if not byAsset[id] then
+          byAsset[id] = {}
+          table.insert(assetIds, id)
+        end
+        table.insert(byAsset[id], published)
       end
-      table.insert(byAsset[id], published)
     end
   end
 
@@ -194,21 +238,59 @@ local function restoreAlbumContents(api, albumId, collection, updates)
   end
 end
 
---- Finds the album for the collection, creating it if it doesn't exist.
+--- Whether a setting is missing or only whitespace.
+---@param value string?
+---@return boolean
+local function isBlank(value)
+  return string.match(value or "", "^%s*$") ~= nil
+end
+
+--- The name to create the collection's album with: the linked album's saved
+--- name, otherwise the name chosen for a new album, otherwise the collection's.
+---@param collection LrPublishedCollection
+---@return string
+local function albumNameFor(collection)
+  local settings = collectionSettings(collection)
+  if not isBlank(settings.albumName) then
+    return settings.albumName --[[@as string]]
+  end
+  if not isBlank(settings.newAlbumName) then
+    return settings.newAlbumName --[[@as string]]
+  end
+  return collection:getName()
+end
+
+--- Finds the album for the collection. The album is normally linked when the
+--- collection is created, but if that failed the chosen album is linked now,
+--- or a new one created. An album deleted from the server is recreated, and
+--- every collection linked to it is linked to the new album.
 ---@param api API
 ---@param exportContext LrExportContext
 ---@param updates PublishedPhotoUpdate[]
 ---@return string | Error
 local function ensureAlbum(api, exportContext, updates)
   local collection = exportContext.publishedCollection
-  local albumId = collection:getRemoteId()
-  local recreating = false
+  local settings = collectionSettings(collection)
+  local remoteId = collection:getRemoteId()
+
+  ---@type string?
+  local albumId = remoteId and tostring(remoteId) or nil
+  if not albumId and not isBlank(settings.albumId) and settings.albumId ~= "new" then
+    logger:debug("Collection", collection:getName(), "isn't linked to its chosen album", settings.albumId, "yet")
+    albumId = settings.albumId
+  end
 
   if albumId then
-    local existing = api:getAlbum(tostring(albumId))
+    local existing = api:getAlbum(albumId)
     if Utils.isSuccess(existing) then
-      logger:debug("Using existing album", albumId)
-      return tostring(albumId)
+      if remoteId then
+        logger:debug("Using existing album", albumId)
+      else
+        logger:debug("Linking collection", collection:getName(), "to album", albumId)
+        exportContext.exportSession:recordRemoteCollectionId(albumId)
+        exportContext.exportSession:recordRemoteCollectionUrl(api:albumUrl(albumId))
+      end
+      return albumId
     end
 
     if Utils.error(existing).code ~= "notFound" then
@@ -216,22 +298,45 @@ local function ensureAlbum(api, exportContext, updates)
     end
 
     logger:warn("Album no longer exists on the server, creating a new one", albumId)
-    recreating = true
   end
 
-  local album = api:createAlbum(collection:getName())
+  local album = api:createAlbum(albumNameFor(collection))
   if Utils.isError(album) then
     return Utils.error(album)
   end
 
   local newAlbumId = Utils.result(album).id
-  logger:debug("Created album", newAlbumId)
+  local newAlbumUrl = api:albumUrl(newAlbumId)
+  logger:debug("Created album", newAlbumId, "for collection", collection:getName())
   exportContext.exportSession:recordRemoteCollectionId(newAlbumId)
-  exportContext.exportSession:recordRemoteCollectionUrl(api:albumUrl(newAlbumId))
+  exportContext.exportSession:recordRemoteCollectionUrl(newAlbumUrl)
 
-  if recreating then
-    restoreAlbumContents(api, newAlbumId, collection, updates)
+  if not albumId then
+    return newAlbumId
   end
+
+  -- The other collections linked to the deleted album share the new one.
+  local linked = { collection }
+  ---@type LrPublishedCollection[]
+  local others = {}
+  for _, other in ipairs(linkedCollections(exportContext.publishService, albumId)) do
+    if other.localIdentifier ~= collection.localIdentifier then
+      table.insert(linked, other)
+      table.insert(others, other)
+    end
+  end
+
+  if #others > 0 then
+    Utils.runWithWriteAccess(logger, "Link Recreated Album", function()
+      for _, other in ipairs(others) do
+        logger:debug("Linking collection", other:getName(), "to recreated album", newAlbumId)
+        other:setRemoteId(newAlbumId)
+        other:setRemoteUrl(newAlbumUrl)
+      end
+    end)
+  end
+
+  restoreAlbumContents(api, newAlbumId, linked, updates)
 
   return newAlbumId
 end
@@ -241,7 +346,8 @@ end
 ---@field elsewhere { [number]: LrPublishedPhoto[] } Published copies of photos in the collections other than the
 ---one given, keyed by the photo's local identifier.
 ---@field byAsset { [string]: LrPublishedPhoto[] } Published photos in all of the collections, keyed by asset.
----@field albums { [string]: string } The albums published from the collections, mapped to the collection's name.
+---@field albums { [string]: string[] } The albums published from the collections, mapped to the names of the
+---collections linked to them.
 ---@field assetAlbums { [string]: { [string]: boolean } } For each asset, the albums of the collections with a
 ---published photo that uses it.
 ---@field withAlbum { [LrPublishedPhoto]: boolean } The published photos in collections that add them to an
@@ -261,7 +367,8 @@ end
 ---@param collection LrPublishedCollection
 ---@param albumId string
 local function addCollectionAlbum(contents, collection, albumId)
-  contents.albums[albumId] = collection:getName()
+  contents.albums[albumId] = contents.albums[albumId] or {}
+  table.insert(contents.albums[albumId], collection:getName())
 
   for _, published in ipairs(collection:getPublishedPhotos()) do
     local remoteId = published:getRemoteId()
@@ -747,9 +854,9 @@ end
 ---@param api API
 ---@param assetIds string[]
 ---@param allowedAlbums fun(id: string): { [string]: any } The albums each asset may be in and still be deleted.
----@param collectionForAlbum { [string]: string } The published albums, for explaining decisions in the log.
+---@param collectionsForAlbum { [string]: string[] } The published albums, for explaining decisions in the log.
 ---@return string[] # The assets that can be deleted.
-local function withoutAssetsUsedElsewhere(api, assetIds, allowedAlbums, collectionForAlbum)
+local function withoutAssetsUsedElsewhere(api, assetIds, allowedAlbums, collectionsForAlbum)
   if #assetIds == 0 then
     return assetIds
   end
@@ -780,15 +887,15 @@ local function withoutAssetsUsedElsewhere(api, assetIds, allowedAlbums, collecti
           ipairs(Utils.result(albums) --[[@as Album[] ]])
         do
           if not allowed[album.id] then
-            local collectionName = collectionForAlbum[album.id]
-            if collectionName then
+            local collectionNames = collectionsForAlbum[album.id]
+            if collectionNames then
               logger:debug(
                 "Keeping asset",
                 id,
                 "which is in album",
                 album.albumName,
-                "but not in its collection",
-                collectionName
+                "but not in its collections",
+                table.concat(collectionNames, ", ")
               )
             else
               logger:debug("Keeping asset", id, "which is in album", album.albumName, "not published from Lightroom")
@@ -1052,8 +1159,10 @@ local function publishPhotos(exportContext, scope, session)
   end
 
   local contents = serviceContents(exportContext.publishService, exportContext.publishedCollection)
-  if albumId then
-    -- The collection's album may have just been created so isn't recorded yet.
+  local recordedAlbum = exportContext.publishedCollection:getRemoteId()
+  if albumId and (not recordedAlbum or tostring(recordedAlbum) ~= albumId) then
+    -- The collection's album may have just been linked or created so isn't
+    -- recorded yet.
     addCollectionAlbum(contents, exportContext.publishedCollection, albumId)
   end
 
@@ -1255,6 +1364,33 @@ local function deleteOrphanedAssets(api, publishService, collection, assetIds)
   return api:deleteAssetsIfExists(orphans)
 end
 
+--- Removes assets from the collection's album, if it has one, except those
+--- the album's other linked collections still use.
+---@param api API
+---@param publishService LrPublishService
+---@param collection LrPublishedCollection
+---@param assetIds string[]
+---@return true | Error
+local function removeFromAlbum(api, publishService, collection, assetIds)
+  local remoteId = collection:getRemoteId()
+  if not remoteId then
+    return true
+  end
+
+  local albumId = tostring(remoteId)
+  local ids = withoutAssetsInLinkedCollections(publishService, collection, albumId, assetIds)
+  if #ids == 0 then
+    return true
+  end
+
+  logger:debug("Removing assets", table.concat(ids, ", "), "from album", albumId)
+  local removed = ignoreMissingAlbum(api:removeAssetsFromAlbum(albumId, ids))
+  if Utils.isError(removed) then
+    return Utils.error(removed)
+  end
+  return true
+end
+
 ---@param publishSettings PublishSettings
 ---@param arrayOfPhotoIds (string | number)[]
 ---@param deletedCallback fun(id: string | number)
@@ -1275,13 +1411,9 @@ function Provider.deletePhotosFromPublishedCollection(
     table.insert(ids, tostring(id))
   end
 
-  local albumId = collection:getRemoteId()
-  if albumId then
-    logger:debug("Removing assets", table.concat(ids, ", "), "from album", albumId)
-    local removed = ignoreMissingAlbum(api:removeAssetsFromAlbum(tostring(albumId), ids))
-    if Utils.isError(removed) then
-      error(Utils.errorString(removed))
-    end
+  local removed = removeFromAlbum(api, collection:getService(), collection, ids)
+  if Utils.isError(removed) then
+    error(Utils.errorString(removed))
   end
 
   local deleted = deleteOrphanedAssets(api, collection:getService(), collection, ids)
@@ -1313,14 +1445,13 @@ function Provider.deletePublishedCollection(publishSettings, info)
 
   logger:debug("Deleting collection", info.name, "with assets", table.concat(ids, ", "))
 
-  -- The album is deleted first so the assets no longer appear in shared spaces
-  -- that it is linked to, which would otherwise keep them.
-  if info.remoteId then
-    logger:debug("Deleting album", info.remoteId)
-    local result = ignoreMissingAlbum(api:deleteAlbum(tostring(info.remoteId)))
-    if Utils.isError(result) then
-      error(Utils.errorString(result))
-    end
+  -- The album may be shared with other collections or have existed before the
+  -- collection, so it stays and only loses the collection's assets. They are
+  -- removed first so they no longer appear in shared spaces that it is linked
+  -- to, which would otherwise keep them.
+  local removed = removeFromAlbum(api, info.publishService, collection, ids)
+  if Utils.isError(removed) then
+    error(Utils.errorString(removed))
   end
 
   local deleted = deleteOrphanedAssets(api, info.publishService, collection, ids)
@@ -1458,26 +1589,39 @@ function Provider.verifyService(publishService, scope)
         end
       end)
 
-      eachWithProgress(steps, Utils.listCollections(publishService), function(_, _, collection)
-        -- Assets added to an album in the gallery by hand stay there.
+      -- Several collections may be linked to one album, so each album is
+      -- checked once against all of its collections.
+      ---@type string[]
+      local albumIds = {}
+      ---@type { [string]: LrPublishedCollection[] }
+      local albumCollections = {}
+      for _, collection in ipairs(Utils.listCollections(publishService)) do
+        local remoteId = collection:getRemoteId()
         if not publishesToAlbum(collection) then
           logger:debug("Collection", collection:getName(), "publishes without an album")
-          return
-        end
-
-        local remoteId = collection:getRemoteId()
-        if not remoteId then
+        elseif not remoteId then
           logger:debug("Collection", collection:getName(), "has no album yet")
-          return
+        else
+          local albumId = tostring(remoteId)
+          if not albumCollections[albumId] then
+            albumCollections[albumId] = {}
+            table.insert(albumIds, albumId)
+          end
+          table.insert(albumCollections[albumId], collection)
         end
-        local albumId = tostring(remoteId)
+      end
+
+      eachWithProgress(steps, albumIds, function(_, _, albumId)
+        local collections = albumCollections[albumId]
 
         local album = api:getAlbum(albumId)
         if Utils.isError(album) and Utils.error(album).code == "notFound" then
-          logger:warn("Album", albumId, "for collection", collection:getName(), "no longer exists")
-          for _, published in ipairs(collection:getPublishedPhotos()) do
-            if published:getRemoteId() then
-              republish(published, "is in collection " .. collection:getName() .. " whose album no longer exists")
+          for _, collection in ipairs(collections) do
+            logger:warn("Album", albumId, "for collection", collection:getName(), "no longer exists")
+            for _, published in ipairs(collection:getPublishedPhotos()) do
+              if published:getRemoteId() then
+                republish(published, "is in collection " .. collection:getName() .. " whose album no longer exists")
+              end
             end
           end
           return
@@ -1496,22 +1640,24 @@ function Provider.verifyService(publishService, scope)
         local expected = {}
         ---@type string[]
         local toAdd = {}
-        for _, published in ipairs(collection:getPublishedPhotos()) do
-          local publishedId = published:getRemoteId()
-          if publishedId then
-            local id = tostring(publishedId)
-            if not expected[id] then
-              expected[id] = {}
-              if onServer[id] and not inAlbum[id] then
-                table.insert(toAdd, id)
+        for _, collection in ipairs(collections) do
+          for _, published in ipairs(collection:getPublishedPhotos()) do
+            local publishedId = published:getRemoteId()
+            if publishedId then
+              local id = tostring(publishedId)
+              if not expected[id] then
+                expected[id] = {}
+                if onServer[id] and not inAlbum[id] then
+                  table.insert(toAdd, id)
+                end
               end
+              table.insert(expected[id], published)
             end
-            table.insert(expected[id], published)
           end
         end
 
-        -- Only assets from Lightroom are removed, so assets added to the album
-        -- in the gallery stay.
+        -- Only assets from Lightroom that none of the album's collections use
+        -- are removed, so assets added to the album in the gallery stay.
         ---@type string[]
         local toRemove = {}
         for id in pairs(inAlbum) do
@@ -2031,18 +2177,126 @@ function Provider.sectionsForTopOfDialog(f, propertyTable) -- luacheck: ignore p
   }
 end
 
---- The album setting can only be chosen when the collection is created.
----@param f LrViewFactory
+-- How often the task holding a collection dialog's albums checks whether the
+-- dialog has closed.
+local DIALOG_POLL_SECONDS = 0.5
+
+-- The albumId setting that creates a new album.
+local NEW_ALBUM = "new"
+
+--- The collection dialog's album popup items and loading status.
+---@class AlbumProperties : LrObservableTable
+---@field items { title: string, value: string }[]
+---@field status string
+
+---@class CollectionDialog
+---@field closed boolean Set by endDialogForCollectionSettings.
+---@field albums AlbumProperties? Set once the task has started.
+
+-- The open collection dialogs, keyed by their collection settings.
+---@type { [table]: CollectionDialog }
+local collectionDialogs = setmetatable({}, { __mode = "k" })
+
+--- Lets the collection be saved only once its album is chosen: an existing
+--- album, or a new one with a name.
+---@param settings table
+local function updateCanSaveCollection(settings)
+  local choice = settings.albumId
+  settings.LR_canSaveCollection = settings.publishToAlbum ~= true
+    or (choice == NEW_ALBUM and not isBlank(settings.newAlbumName))
+    or (choice ~= NEW_ALBUM and not isBlank(choice))
+end
+
+--- Fills the album popup with the albums on the server, after the item that
+--- creates a new one.
 ---@param publishSettings PublishSettings
----@param info table
----@return table
-function Provider.viewForCollectionSettings(f, publishSettings, info) -- luacheck: ignore publishSettings
-  local settings = info.collectionSettings
-  if settings.publishToAlbum == nil then
-    settings.publishToAlbum = false
+---@param albums AlbumProperties
+local function loadAlbums(publishSettings, albums)
+  albums.status = LOC("$$$/LrNoodle/Collection/Loading=Loading the gallery's albums…")
+
+  local result = API.new(publishSettings):getAlbums()
+  if Utils.isError(result) then
+    logger:warn("Failed to load the gallery's albums", Utils.errorString(result))
+    albums.status = Utils.errorString(result)
+    return
   end
 
-  local creating = info.publishedCollection == nil
+  local list = Utils.result(result) --[[@as Album[] ]]
+  table.sort(list, function(a, b)
+    return string.lower(a.albumName) < string.lower(b.albumName)
+  end)
+
+  local items = { albums.items[1] }
+  for _, album in ipairs(list) do
+    table.insert(items, { title = album.albumName, value = album.id })
+  end
+  logger:debug("Loaded", #list, "albums from the gallery")
+
+  albums.items = items
+  albums.status = ""
+end
+
+--- Makes the property table holding the album popup's items. A property
+--- table only notifies the dialog while its function context is alive and the
+--- dialog callbacks have none, so a task keeps one alive until
+--- endDialogForCollectionSettings.
+---@param publishSettings PublishSettings
+---@param settings table The dialog's collection settings.
+---@return AlbumProperties
+local function albumProperties(publishSettings, settings)
+  ---@type CollectionDialog
+  local dialog = { closed = false }
+  collectionDialogs[settings] = dialog
+
+  Utils.runAsync(logger, "collectionDialog", function(context)
+    local albums = LrBinding.makePropertyTable(context) --[[@as AlbumProperties]]
+    albums.items = {
+      { title = LOC("$$$/LrNoodle/Collection/NewAlbum=Create a new album"), value = NEW_ALBUM },
+    }
+    albums.status = ""
+    dialog.albums = albums
+
+    loadAlbums(publishSettings, albums)
+
+    while not dialog.closed do
+      LrTasks.sleep(DIALOG_POLL_SECONDS)
+    end
+  end)
+
+  while not dialog.albums do
+    LrTasks.yield()
+  end
+  return dialog.albums --[[@as AlbumProperties]]
+end
+
+--- The view for a new collection: whether it publishes to an album, and which.
+---@param f LrViewFactory
+---@param publishSettings PublishSettings
+---@param settings table
+---@return table
+local function newCollectionView(f, publishSettings, settings)
+  if settings.albumId == nil then
+    settings.albumId = NEW_ALBUM
+  end
+
+  -- A new album is named after the collection until its name is edited.
+  local liveName = settings.LR_liveName or ""
+  if settings.newAlbumName == nil then
+    settings.newAlbumName = liveName
+  end
+  settings:addObserver("LR_liveName", function(_, _, name)
+    if settings.newAlbumName == liveName then
+      settings.newAlbumName = name or ""
+    end
+    liveName = name or ""
+  end)
+
+  updateCanSaveCollection(settings)
+  for _, key in ipairs({ "publishToAlbum", "albumId", "newAlbumName" }) do
+    settings:addObserver(key, updateCanSaveCollection)
+  end
+
+  local albums = albumProperties(publishSettings, settings)
 
   return f:group_box({
     title = LOC("$$$/LrNoodle/Collection/Title=Noodle Gallery"),
@@ -2050,12 +2304,89 @@ function Provider.viewForCollectionSettings(f, publishSettings, info) -- luachec
     bind_to_object = settings,
 
     f:column({
+      fill_horizontal = 1,
       spacing = f:control_spacing(),
 
       f:checkbox({
         title = LOC("$$$/LrNoodle/Collection/Album=Add photos to an album in the gallery"),
         value = bind("publishToAlbum"),
-        enabled = creating,
+      }),
+
+      -- Rows and columns don't support visible, so views wrap anything to hide.
+      f:view({
+        fill_horizontal = 1,
+        visible = bind("publishToAlbum"),
+
+        f:column({
+          fill_horizontal = 1,
+          spacing = f:control_spacing(),
+
+          f:row({
+            spacing = f:label_spacing(),
+
+            f:static_text({
+              title = LOC("$$$/LrNoodle/Collection/AlbumLabel=Album:"),
+              alignment = "right",
+              width = LrView.share("collection_label_width"),
+            }),
+
+            f:popup_menu({
+              width_in_chars = 30,
+              items = bind({ key = "items", bind_to_object = albums }),
+              value = bind("albumId"),
+            }),
+          }),
+
+          f:view({
+            fill_horizontal = 1,
+            visible = bind({
+              key = "albumId",
+              transform = function(value)
+                return value == NEW_ALBUM
+              end,
+            }),
+
+            f:row({
+              spacing = f:label_spacing(),
+
+              f:static_text({
+                title = LOC("$$$/LrNoodle/Collection/NameLabel=Album name:"),
+                alignment = "right",
+                width = LrView.share("collection_label_width"),
+              }),
+
+              f:edit_field({
+                width_in_chars = 30,
+                immediate = true,
+                value = bind("newAlbumName"),
+              }),
+            }),
+          }),
+
+          f:view({
+            fill_horizontal = 1,
+            visible = bind({
+              key = "status",
+              bind_to_object = albums,
+              transform = function(value)
+                return not isBlank(value)
+              end,
+            }),
+
+            f:row({
+              spacing = f:label_spacing(),
+
+              f:spacer({
+                width = LrView.share("collection_label_width"),
+              }),
+
+              f:static_text({
+                fill_horizontal = 1,
+                title = bind({ key = "status", bind_to_object = albums }),
+              }),
+            }),
+          }),
+        }),
       }),
 
       f:static_text({
@@ -2063,6 +2394,113 @@ function Provider.viewForCollectionSettings(f, publishSettings, info) -- luachec
       }),
     }),
   })
+end
+
+--- The album can only be chosen when the collection is created.
+---@param f LrViewFactory
+---@param publishSettings PublishSettings
+---@param info table
+---@return table
+function Provider.viewForCollectionSettings(f, publishSettings, info)
+  local settings = info.collectionSettings
+  if settings.publishToAlbum == nil then
+    settings.publishToAlbum = false
+  end
+
+  if info.publishedCollection == nil then
+    return newCollectionView(f, publishSettings, settings)
+  end
+
+  local column = {
+    spacing = f:control_spacing(),
+
+    f:checkbox({
+      title = LOC("$$$/LrNoodle/Collection/Album=Add photos to an album in the gallery"),
+      value = bind("publishToAlbum"),
+      enabled = false,
+    }),
+  }
+
+  if settings.publishToAlbum == true and not isBlank(settings.albumName) then
+    table.insert(
+      column,
+      f:static_text({
+        title = LOC("$$$/LrNoodle/Collection/LinkedAlbum=Album: ^1", settings.albumName),
+      })
+    )
+  end
+
+  table.insert(
+    column,
+    f:static_text({
+      title = LOC("$$$/LrNoodle/Collection/AlbumFixed=This can't be changed once the collection is created."),
+    })
+  )
+
+  return f:group_box({
+    title = LOC("$$$/LrNoodle/Collection/Title=Noodle Gallery"),
+    fill_horizontal = 1,
+    bind_to_object = settings,
+
+    f:column(column),
+  })
+end
+
+--- Lets the task holding the dialog's albums end.
+---@param publishSettings PublishSettings
+---@param info table
+function Provider.endDialogForCollectionSettings(publishSettings, info) -- luacheck: ignore publishSettings
+  local dialog = collectionDialogs[info.collectionSettings]
+  if dialog then
+    dialog.closed = true
+    collectionDialogs[info.collectionSettings] = nil
+  end
+end
+
+--- Links a new collection to the album chosen for it, creating the album if a
+--- new one was chosen. If that fails the album is linked when the collection
+--- is published. Does nothing for a collection without an album or one that
+--- is already linked, such as when an existing collection is edited.
+---@param publishSettings PublishSettings
+---@param info table
+function Provider.updateCollectionSettings(publishSettings, info)
+  local settings = info.collectionSettings
+  ---@type LrPublishedCollection
+  local collection = info.publishedCollection
+  if settings.publishToAlbum ~= true or collection:getRemoteId() then
+    return
+  end
+
+  local api = API.new(publishSettings)
+
+  ---@type Album | Error
+  local album
+  if isBlank(settings.albumId) or settings.albumId == NEW_ALBUM then
+    local name = isBlank(settings.newAlbumName) and info.name or settings.newAlbumName
+    logger:debug("Creating album", name, "for collection", info.name)
+    album = api:createAlbum(name)
+  else
+    logger:debug("Linking collection", info.name, "to album", settings.albumId)
+    album = api:getAlbum(settings.albumId)
+  end
+
+  if Utils.isError(album) then
+    logger:warn(
+      "Failed to link collection",
+      info.name,
+      "to its album, so it will be linked when published",
+      Utils.errorString(album)
+    )
+    return
+  end
+
+  local linked = Utils.result(album) --[[@as Album]]
+  logger:debug("Linked collection", info.name, "to album", linked.id, linked.albumName)
+  Utils.runWithWriteAccess(logger, "Link Album", function()
+    collection:setRemoteId(linked.id)
+    collection:setRemoteUrl(api:albumUrl(linked.id))
+    collection:setCollectionSettings({ publishToAlbum = true, albumId = linked.id, albumName = linked.albumName })
+  end)
 end
 
 ---@param f LrViewFactory

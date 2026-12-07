@@ -61,10 +61,12 @@ The API key can be given every permission, or limited to just the ones the plugi
 ## Publishing
 
 - **Collections and albums**: when you create a collection, tick **Add photos to an album in the gallery**
-  to publish to an album with the same name. Otherwise its photos are only uploaded. The default collection
-  of a new service has no album. You can't change this setting once the collection exists. The album is
-  created the first time the collection is published, and renaming the collection renames it. **Show in
-  Noodle Gallery** opens the album, or the gallery's timeline for a collection without one.
+  and choose one of the gallery's albums, or create a new one (named after the collection unless you change
+  it). Otherwise its photos are only uploaded. The default collection of a new service has no album. You
+  can't change the album once the collection exists, and the collection's name has nothing to do with it:
+  renaming either one doesn't rename the other. Several collections can share an album, which then holds
+  the photos of all of them. **Show in Noodle Gallery** opens the album, or the gallery's timeline for a
+  collection without one.
 - **Photos in several collections**: a photo is uploaded once and the same gallery asset is added to every
   album it is published to. Adding an already published photo to another collection just adds it to that
   album without uploading it again.
@@ -79,7 +81,8 @@ The API key can be given every permission, or limited to just the ones the plugi
   space, in an album that isn't published from Lightroom, or in a published album you added them to in the
   gallery.
 - **Photos deleted in the gallery**: if a photo or album has been deleted in the gallery it is uploaded or
-  created again the next time you publish. Assets in the gallery's trash are restored.
+  created again the next time you publish. A recreated album gets the name it had when it was chosen, and
+  every collection that shared the old album uses the new one. Assets in the gallery's trash are restored.
 - **Duplicates**: if the gallery already has an identical file, for example one uploaded from your phone,
   that asset is used instead of uploading another copy, and restored if it is in the gallery's trash. From
   then on Lightroom owns it: it takes over the albums, favourite and so on of any asset previously
@@ -92,8 +95,9 @@ The API key can be given every permission, or limited to just the ones the plugi
 
 ## Removing photos and collections
 
-- Removing a photo from a collection removes it from that collection's album, if it has one.
-- Deleting a collection deletes its album, if it has one.
+- Removing a photo from a collection removes it from that collection's album, if it has one, unless another
+  collection sharing the album still has the photo.
+- Deleting a collection removes its photos from its album in the same way, but never deletes the album.
 
 A photo is only moved to the gallery's trash if nothing else is using it. It is kept if it is:
 
@@ -115,8 +119,8 @@ gallery and fixes what it can:
 
 - Photos whose asset has been deleted from the gallery, or whose collection's album has been deleted, are
   marked to be republished.
-- Each published album gets any of its collection's photos it is missing, and photos from Lightroom that
-  aren't in its collection are removed. Photos added to the album in the gallery are left alone.
+- Each published album gets any of its collections' photos it is missing, and photos from Lightroom that
+  aren't in any of its collections are removed. Photos added to the album in the gallery are left alone.
   Collections without an album have no album to check, and their photos count as in use.
 - Assets uploaded by the service that no published photo uses any more are moved to the gallery's trash,
   unless they are in use as described above. They aren't permanently deleted, so if you run it against an
