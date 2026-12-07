@@ -182,6 +182,24 @@ describe("Provider", function()
       assert.are.equal("better", lr.header(lr.http.requests[2], "x-api-key"))
     end)
 
+    it("records when the api key changes so the settings can be saved", function()
+      lr.respondJson(200, { id = "user" })
+      local properties = newPropertyTable({
+        url = "https://gallery.example.com",
+        LR_editingExistingPublishConnection = true,
+        apiKeyChanged = 100,
+      })
+      Provider.startDialog(properties)
+      assert.are.equal(100, properties.apiKeyChanged)
+
+      lr.state.currentTime = 500
+      lr.respondJson(200, { id = "user" })
+      properties.apiKey = "better"
+      properties.observers.apiKey(properties)
+
+      assert.are.equal(500, properties.apiKeyChanged)
+    end)
+
     it("ignores results from outdated checks", function()
       -- Hold the async checks so they can be completed out of order.
       local tasks = {}

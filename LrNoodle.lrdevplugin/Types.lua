@@ -6,6 +6,7 @@
 ---retrieved from the password storage.
 ---@field serviceId string? A random UUID identifying the publish service, created when its settings are first
 ---opened. Services created before it was added have none until their settings are saved.
+---@field apiKeyChanged number? When the API key was last edited, so that Lightroom enables saving the settings.
 
 ---@class UploadSource Recorded in the "LrNoodle" metadata of every uploaded asset.
 ---@field publishService string The `serviceId` of the publish service that uploaded the asset.

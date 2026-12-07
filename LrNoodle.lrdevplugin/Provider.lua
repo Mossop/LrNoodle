@@ -32,13 +32,16 @@ Provider.hideSections = {
 }
 
 -- The API key is kept in Lightroom's encrypted password storage rather than in
--- the settings.
+-- the settings. Lightroom only enables saving an existing service when a
+-- setting changes, so editing the key sets `apiKeyChanged` to the time of the
+-- edit.
 Provider.exportPresetFields = {
   { key = "url", default = "" },
   { key = "replacePeopleTags", default = false },
   { key = "peopleReplacementTag", default = "" },
   { key = "replacePeopleInVideos", default = false },
   { key = "serviceId", default = "" },
+  { key = "apiKeyChanged", default = 0 },
 }
 
 Provider.publish_fallbackNameBinding = "url"
@@ -1886,7 +1889,10 @@ function Provider.startDialog(propertyTable)
   verifySettings(propertyTable)
 
   propertyTable:addObserver("url", verifySettings)
-  propertyTable:addObserver("apiKey", verifySettings)
+  propertyTable:addObserver("apiKey", function()
+    propertyTable.apiKeyChanged = LrDate.currentTime()
+    verifySettings(propertyTable)
+  end)
 
   updatePeopleSettings(propertyTable)
   for _, key in ipairs({
