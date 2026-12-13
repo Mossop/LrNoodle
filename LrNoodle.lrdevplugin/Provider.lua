@@ -1124,6 +1124,11 @@ local function runCleanUp(session)
   end
 end
 
+-- The steps publishPhotos reports progress for: setup, planning, then
+-- rendering and uploading, which take most of the time so get the rest.
+local PUBLISH_STEPS = 10
+local PUBLISH_UPLOAD_STEPS = 8
+
 --- Publishes the photos in the export, collecting the changes needed to other
 --- published photos.
 ---@param exportContext LrExportContext
@@ -1227,7 +1232,7 @@ local function publishPhotos(exportContext, scope, session)
         end
       end
     end
-  end)
+  end, PUBLISH_UPLOAD_STEPS)
 
   -- Done here so the progress covers it. If publishing is interrupted it is
   -- done once publishing ends.
@@ -1252,7 +1257,7 @@ function Provider.processRenderedPhotos(context, exportContext)
   local session = { updates = {} }
 
   local success, failure = LrFunctionContext.pcallWithContext("publishPhotos", function()
-    ProgressScope.forExportContext(title, 3, exportContext, function(scope)
+    ProgressScope.forExportContext(title, PUBLISH_STEPS, exportContext, function(scope)
       publishPhotos(exportContext, scope, session)
     end)
   end)

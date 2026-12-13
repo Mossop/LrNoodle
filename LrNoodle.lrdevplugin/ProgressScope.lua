@@ -9,6 +9,7 @@ local logger = require("Logging")("ProgressScope")
 
 ---@class ProgressScope
 ---@field private inChild boolean
+---@field protected childSteps number
 ---@field protected current number
 ---@field protected total number
 ---@field protected depth fun(self: ProgressScope): number
@@ -25,6 +26,7 @@ setmetatable(InnerProgressScope, { __index = ProgressScope })
 
 ---@class RootProgressScope : ProgressScope
 ---@field private scope LrProgressScope
+---@field private linked LrProgressScope? Another scope for the same task. Canceling either cancels both.
 local RootProgressScope = {}
 
 setmetatable(RootProgressScope, { __index = ProgressScope })
@@ -100,12 +102,14 @@ end
 ---@generic T
 ---@param total number
 ---@param func fun(scope: ProgressScope): T | nil
+---@param steps number? How many of this scope's steps the child covers. Defaults to 1.
 ---@return T
-function ProgressScope:childScope(total, func)
+function ProgressScope:childScope(total, func, steps)
+  self.childSteps = steps or 1
   local scope = InnerProgressScope.new(self, total)
   scope:updatePosition(true)
 
-  local target = self.current + 1
+  local target = self.current + self.childSteps
   self.inChild = true
   local result = func(scope)
   self.inChild = false
@@ -128,6 +132,7 @@ function InnerProgressScope.new(parent, total)
   local progressScope = {
     parent = parent,
     inChild = false,
+    childSteps = 1,
     current = 0,
     total = total,
   }
@@ -149,7 +154,7 @@ end
 ---@param position number
 ---@param noYield boolean?
 function InnerProgressScope:updateChildPosition(position, noYield)
-  self.parent:updateChildPosition((self.current + position) / self.total, noYield)
+  self.parent:updateChildPosition((self.current + position * self.childSteps) / self.total, noYield)
 end
 
 ---@return boolean
@@ -159,12 +164,15 @@ end
 
 ---@param scope LrProgressScope
 ---@param total number
+---@param linked LrProgressScope?
 ---@return RootProgressScope
-function RootProgressScope.new(scope, total)
+function RootProgressScope.new(scope, total, linked)
   ---@type RootProgressScope
   local progressScope = {
     scope = scope,
+    linked = linked,
     inChild = false,
+    childSteps = 1,
     current = 0,
     total = total,
   }
@@ -188,7 +196,11 @@ function RootProgressScope:setPosition(position, noYield)
     LrTasks.yield()
   end
 
-  if self.scope:isCanceled() then
+  if self:isCanceled() then
+    self.scope:cancel()
+    if self.linked then
+      self.linked:cancel()
+    end
     LrErrors.throwCanceled()
   end
 end
@@ -196,7 +208,7 @@ end
 ---@param position number
 ---@param noYield boolean?
 function RootProgressScope:updateChildPosition(position, noYield)
-  self:setPosition((self.current + position) / self.total, noYield)
+  self:setPosition((self.current + position * self.childSteps) / self.total, noYield)
 end
 
 ---@param noYield boolean?
@@ -206,15 +218,16 @@ end
 
 ---@return boolean
 function RootProgressScope:isCanceled()
-  return self.scope:isCanceled()
+  return self.scope:isCanceled() or (self.linked ~= nil and self.linked:isCanceled())
 end
 
 ---@generic T
 ---@param title string
 ---@param total number
+---@param linked LrProgressScope?
 ---@param func fun(scope: ProgressScope, functionContext: LrFunctionContext): T | nil
 ---@return T
-function ProgressScope.new(title, total, func)
+local function newRootScope(title, total, linked, func)
   local success, result = LrFunctionContext.pcallWithContext(title, function(context)
     local scope = LrProgressScope({
       title = title,
@@ -222,7 +235,7 @@ function ProgressScope.new(title, total, func)
     })
     scope:setCancelable(true)
 
-    local rootScope = RootProgressScope.new(scope, total)
+    local rootScope = RootProgressScope.new(scope, total, linked)
 
     return func(rootScope, context)
   end)
@@ -237,17 +250,28 @@ end
 ---@generic T
 ---@param title string
 ---@param total number
+---@param func fun(scope: ProgressScope, functionContext: LrFunctionContext): T | nil
+---@return T
+function ProgressScope.new(title, total, func)
+  return newRootScope(title, total, nil, func)
+end
+
+--- Lightroom moves the export's progress scope as photos render, which fights
+--- with our positions, so progress is shown in a scope of our own. Canceling
+--- either scope cancels both.
+---@generic T
+---@param title string
+---@param total number
 ---@param exportContext LrExportContext
 ---@param func fun(scope: ProgressScope): T | nil
 ---@return T
 function ProgressScope.forExportContext(title, total, exportContext, func)
-  local scope = exportContext:configureProgress({
+  local exportScope = exportContext:configureProgress({
     title = title,
   })
-  scope:setCancelable(true)
+  exportScope:setCancelable(true)
 
-  local rootScope = RootProgressScope.new(scope, total)
-  return func(rootScope)
+  return newRootScope(title, total, exportScope, func)
 end
 
 return ProgressScope

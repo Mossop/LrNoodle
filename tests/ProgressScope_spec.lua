@@ -61,22 +61,52 @@ describe("ProgressScope", function()
   end)
 
   describe("forExportContext", function()
-    it("uses the export context's progress scope", function()
-      local exportContext = {
-        configureProgress = function(_, params)
-          return lr.newProgressScope(params)
-        end,
-      }
+    local exportContext = {
+      configureProgress = function(_, params)
+        return lr.newProgressScope(params)
+      end,
+    }
 
+    it("shows progress in its own scope, not the export's", function()
       local result = ProgressScope.forExportContext("Export", 2, exportContext, function(scope)
         scope:advance()
         return "result"
       end)
 
       assert.are.equal("result", result)
-      assert.are.equal("Export", lr.progressScopes[1].params.title)
-      assert.is_true(lr.progressScopes[1].cancelable)
+      local exportScope, scope = lr.progressScopes[1], lr.progressScopes[2]
+      assert.are.equal("Export", exportScope.params.title)
+      assert.is_nil(exportScope.params.renderPortion)
+      assert.is_true(exportScope.cancelable)
+      assert.are.same({}, exportScope.positions)
+      assert.are.equal("Export", scope.params.title)
+      assert.is_true(scope.cancelable)
       assertPositions({ 0.5 })
+    end)
+
+    it("cancels its own scope when the export is canceled", function()
+      local canceled
+      local ok, err = pcall(ProgressScope.forExportContext, "Export", 2, exportContext, function(scope)
+        lr.progressScopes[1]:cancel()
+        canceled = scope:isCanceled()
+        scope:advance()
+      end)
+
+      assert.is_true(canceled)
+      assert.is_false(ok)
+      assert.is_true(lr.modules.LrErrors.isCanceledError(err))
+      assert.is_true(lr.progressScopes[2].canceled)
+    end)
+
+    it("cancels the export when its own scope is canceled", function()
+      local ok, err = pcall(ProgressScope.forExportContext, "Export", 2, exportContext, function(scope)
+        lr.progressScopes[2]:cancel()
+        scope:advance()
+      end)
+
+      assert.is_false(ok)
+      assert.is_true(lr.modules.LrErrors.isCanceledError(err))
+      assert.is_true(lr.progressScopes[1].canceled)
     end)
   end)
 
@@ -141,6 +171,20 @@ describe("ProgressScope", function()
       end)
 
       assertPositions({ 0, 0.125, 0.25, 0.25 })
+      assert.are.same({}, warnings())
+    end)
+
+    it("maps child progress into several steps of the parent", function()
+      ProgressScope.new("Title", 4, function(scope)
+        scope:advance()
+        scope:childScope(2, function(child)
+          child:advance()
+          child:advance()
+        end, 2)
+        scope:advance()
+      end)
+
+      assertPositions({ 0.25, 0.25, 0.5, 0.75, 0.75, 1 })
       assert.are.same({}, warnings())
     end)
 
