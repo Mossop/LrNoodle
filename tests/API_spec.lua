@@ -229,6 +229,18 @@ describe("API", function()
       err = errorFor({ status = 400, body = json.encode({ message = { "first", "second" } }) })
       assert.are.same({ code = "serverError", args = { "first; second" } }, err)
 
+      err = errorFor({
+        status = 400,
+        body = json.encode({
+          message = "Validation failed",
+          errors = {
+            { code = "invalid_format", path = { "ids", "0" }, message = "Invalid UUID" },
+            { code = "custom", path = {}, message = "Bad request" },
+          },
+        }),
+      })
+      assert.are.same({ code = "serverError", args = { "ids.0: Invalid UUID; Bad request" } }, err)
+
       err = errorFor({ status = 500, body = "not json" })
       assert.are.same({ code = "serverError", args = { "500" } }, err)
     end)

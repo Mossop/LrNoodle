@@ -69,7 +69,9 @@ Use mise tasks, not the tools directly: `mise r test`, `mise r stylua`, `mise r 
 - `PUT /assets/copy` copies the sidecar by default. The plugin always sends `sidecar = false` so a new
   sidecar isn't overwritten.
 - `DELETE /assets` moves to the trash unless `force = true`.
-- Validation errors return `message` as an array of strings.
+- Validation errors return `message` as an array of strings before Immich v4. From v4 `message` is just
+  "Validation failed" and the details are in `errors`, a list of issues with a `message` and a `path`.
+  `parseResponse` handles both.
 - `PUT /assets/{id}` can't clear a location, and clears a rating only with `null` (`json.null`). It takes
   `dateTimeOriginal` as an instant, a time without an offset being UTC, and for an asset with a location
   shows it in the location's time zone. Noodle also recomputes the shown time when the location changes;

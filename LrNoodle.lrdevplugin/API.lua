@@ -69,17 +69,37 @@ local function parseResponse(body, headers)
   local message = tostring(status)
   if body and body ~= "" then
     local decoded = Utils.jsonDecode(logger, body) --[[@as any]]
-    if Utils.isSuccess(decoded) and type(decoded) == "table" and decoded.message then
-      if type(decoded.message) == "table" then
-        -- Validation errors give a list of messages.
-        ---@type string[]
-        local messages = {}
+    if Utils.isSuccess(decoded) and type(decoded) == "table" then
+      ---@type string[]
+      local messages = {}
+      if type(decoded.errors) == "table" and #decoded.errors > 0 then
+        -- Immich v4 gives validation errors as a list of issues, each with a
+        -- message and the path of the field it is about.
+        for _, issue in ipairs(decoded.errors) do
+          if type(issue) == "table" then
+            local text = tostring(issue.message)
+            if type(issue.path) == "table" and #issue.path > 0 then
+              ---@type string[]
+              local parts = {}
+              for _, part in ipairs(issue.path) do
+                table.insert(parts, tostring(part))
+              end
+              text = table.concat(parts, ".") .. ": " .. text
+            end
+            table.insert(messages, text)
+          end
+        end
+      elseif type(decoded.message) == "table" then
+        -- Older servers give validation errors as a list of messages.
         for _, m in ipairs(decoded.message) do
           table.insert(messages, tostring(m))
         end
+      elseif decoded.message then
+        table.insert(messages, tostring(decoded.message))
+      end
+
+      if #messages > 0 then
         message = table.concat(messages, "; ")
-      else
-        message = tostring(decoded.message)
       end
     end
   end
