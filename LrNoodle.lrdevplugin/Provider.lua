@@ -1,6 +1,7 @@
 local LrApplication = import("LrApplication")
 local LrBinding = import("LrBinding")
 local LrDate = import("LrDate")
+local LrDialogs = import("LrDialogs")
 local LrExportSettings = import("LrExportSettings")
 local LrErrors = import("LrErrors")
 local LrFileUtils = import("LrFileUtils")
@@ -22,7 +23,9 @@ local bind = LrView.bind
 
 local Provider = {}
 
-Provider.supportsIncrementalPublish = "only"
+-- The same provider handles plain exports, which keep no link between photos
+-- and assets, and publish services.
+Provider.supportsIncrementalPublish = true
 
 Provider.canExportVideo = true
 
@@ -44,6 +47,8 @@ Provider.exportPresetFields = {
   { key = "replacePeopleInVideos", default = false },
   { key = "serviceId", default = "" },
   { key = "apiKeyChanged", default = 0 },
+  { key = "exportToAlbum", default = false },
+  { key = "exportAlbumId", default = "" },
 }
 
 Provider.publish_fallbackNameBinding = "url"
@@ -625,19 +630,17 @@ end
 ---@class UploadTracker
 ---@field uploadedId string?
 
----@class UploadedRendition
----@field assetId string
----@field replacedId string? An asset whose details were all copied to the new asset.
-
+--- Uploads a rendered file with the photo's dates and any sidecar it needs,
+--- deleting the sidecar afterwards. An asset the upload creates is recorded in
+--- the tracker.
 ---@param api API
----@param assets AssetChecker
 ---@param rendition LrExportRendition
----@param plan RenditionPlan
 ---@param path string
 ---@param settings MetadataSettings
+---@param source UploadSource? Stored as the asset's "LrNoodle" metadata if the upload creates an asset.
 ---@param tracker UploadTracker
----@return UploadedRendition | Error
-local function uploadRendition(api, assets, rendition, plan, path, settings, tracker)
+---@return UploadResult | Error
+local function uploadFile(api, rendition, path, settings, source, tracker)
   local photoId = rendition.photo.localIdentifier
   local fileName = LrPathUtils.leafName(path)
   local dates = photoDates(rendition.photo)
@@ -647,12 +650,6 @@ local function uploadRendition(api, assets, rendition, plan, path, settings, tra
     return Utils.error(sidecar)
   end
   local sidecarPath = Utils.result(sidecar) --[[@as string?]]
-
-  ---@type UploadSource
-  local source = {
-    publishService = (settings --[[@as PublishSettings]]).serviceId --[[@as string]],
-    photoUuid = rendition.photo:getRawMetadata("uuid") --[[@as string]],
-  }
 
   local uploaded = api:uploadAsset(path, fileName, dates, source, sidecarPath)
 
@@ -675,6 +672,35 @@ local function uploadRendition(api, assets, rendition, plan, path, settings, tra
 
   local result = Utils.result(uploaded) --[[@as UploadResult]]
   logger:debug("Photo", photoId, "uploaded as asset", result.id, result.status)
+  return result
+end
+
+---@class UploadedRendition
+---@field assetId string
+---@field replacedId string? An asset whose details were all copied to the new asset.
+
+---@param api API
+---@param assets AssetChecker
+---@param rendition LrExportRendition
+---@param plan RenditionPlan
+---@param path string
+---@param settings MetadataSettings
+---@param tracker UploadTracker
+---@return UploadedRendition | Error
+local function uploadRendition(api, assets, rendition, plan, path, settings, tracker)
+  local photoId = rendition.photo.localIdentifier
+
+  ---@type UploadSource
+  local source = {
+    publishService = (settings --[[@as PublishSettings]]).serviceId --[[@as string]],
+    photoUuid = rendition.photo:getRawMetadata("uuid") --[[@as string]],
+  }
+
+  local uploaded = uploadFile(api, rendition, path, settings, source, tracker)
+  if Utils.isError(uploaded) then
+    return Utils.error(uploaded)
+  end
+  local result = Utils.result(uploaded) --[[@as UploadResult]]
 
   ---@type UploadedRendition
   local uploadedRendition = { assetId = result.id }
@@ -752,6 +778,29 @@ end
 ---@field staleIds string[] Other assets previously used for the photo.
 ---@field changed LrPublishedPhoto[] Copies in other collections that reference a different asset.
 
+--- Adds an asset to an album. An asset already in the album is fine.
+---@param api API
+---@param photoId number
+---@param albumId string
+---@param assetId string
+---@return true | Error
+local function addToAlbum(api, photoId, albumId, assetId)
+  local added = api:addAssetsToAlbum(albumId, { assetId })
+  if Utils.isError(added) then
+    logger:debug("Photo", photoId, "failed to add asset", assetId, "to album", albumId, Utils.errorString(added))
+    return Utils.error(added)
+  end
+
+  for _, result in ipairs(Utils.result(added)) do
+    if not result.success and result.error ~= "duplicate" then
+      logger:debug("Photo", photoId, "album", albumId, "rejected asset", assetId, result.error)
+      return Utils.throw("albumAdd", { tostring(result.error) })
+    end
+  end
+
+  return true
+end
+
 ---@param api API
 ---@param assets AssetChecker
 ---@param albumId string? The collection's album, nil for a collection without one.
@@ -786,17 +835,9 @@ local function publishRendition(api, assets, albumId, rendition, plan, path, set
   end
 
   if albumId then
-    local added = api:addAssetsToAlbum(albumId, { assetId })
+    local added = addToAlbum(api, photoId, albumId, assetId)
     if Utils.isError(added) then
-      logger:debug("Photo", photoId, "failed to add asset", assetId, "to album", albumId, Utils.errorString(added))
       return Utils.error(added)
-    end
-
-    for _, result in ipairs(Utils.result(added)) do
-      if not result.success and result.error ~= "duplicate" then
-        logger:debug("Photo", photoId, "album", albumId, "rejected asset", assetId, result.error)
-        return Utils.throw("albumAdd", { tostring(result.error) })
-      end
     end
 
     logger:debug("Photo", photoId, "published as asset", assetId, "in album", albumId)
@@ -915,17 +956,18 @@ local function withoutAssetsUsedElsewhere(api, assetIds, allowedAlbums, collecti
   return deletable
 end
 
---- Deletes an asset uploaded for a photo that failed to publish.
+--- Deletes an asset uploaded for a photo that failed to publish or export.
 ---@param api API
 ---@param photoId number
+---@param action string "publish" or "export", for the log.
 ---@param tracker UploadTracker
-local function discardUpload(api, photoId, tracker)
+local function discardUpload(api, photoId, action, tracker)
   local id = tracker.uploadedId
   if not id then
     return
   end
 
-  logger:warn("Photo", photoId, "failed to publish, permanently deleting its uploaded asset", id)
+  logger:warn("Photo", photoId, "failed to " .. action .. ", permanently deleting its uploaded asset", id)
   local deleted = api:deleteAssets({ id }, true)
   if Utils.isError(deleted) then
     logger:error("Photo", photoId, "failed to delete uploaded asset", id, Utils.errorString(deleted))
@@ -1058,6 +1100,41 @@ local function finishPublish(api, photoId, result, assets, cleanup, contents, up
   end
 end
 
+--- Publishes or exports a photo. Any asset uploaded that is still in the
+--- tracker is permanently deleted if anything fails, including an unexpected
+--- error or cancellation.
+---@generic T
+---@param api API
+---@param photoId number
+---@param action string "publish" or "export".
+---@param func fun(tracker: UploadTracker): T | Error
+---@return T | Error
+local function protectUpload(api, photoId, action, func)
+  ---@type UploadTracker
+  local tracker = {}
+
+  local success, result = LrFunctionContext.pcallWithContext(action .. "Photo", function()
+    return func(tracker)
+  end)
+
+  if success and Utils.isSuccess(result) then
+    return result
+  end
+
+  discardUpload(api, photoId, action, tracker)
+
+  if success then
+    return result
+  end
+
+  if LrErrors.isCanceledError(result) then
+    LrErrors.throwCanceled()
+  end
+
+  logger:error("Photo", photoId, "failed to " .. action, result)
+  return Utils.throw("exception", { tostring(result) })
+end
+
 --- Publishes a photo and records its asset. Any asset uploaded is deleted if
 --- anything fails, including an unexpected error, before the photo references
 --- it.
@@ -1070,12 +1147,7 @@ end
 ---@param settings MetadataSettings
 ---@return PublishResult | Error
 local function publishAndRecord(api, assets, albumId, rendition, plan, path, settings)
-  local photoId = rendition.photo.localIdentifier
-
-  ---@type UploadTracker
-  local tracker = {}
-
-  local success, result = LrFunctionContext.pcallWithContext("publishPhoto", function()
+  return protectUpload(api, rendition.photo.localIdentifier, "publish", function(tracker)
     local published = publishRendition(api, assets, albumId, rendition, plan, path, settings, tracker)
     if Utils.isError(published) then
       return published
@@ -1089,23 +1161,6 @@ local function publishAndRecord(api, assets, albumId, rendition, plan, path, set
 
     return published
   end)
-
-  if success and Utils.isSuccess(result) then
-    return result
-  end
-
-  discardUpload(api, photoId, tracker)
-
-  if success then
-    return result
-  end
-
-  if LrErrors.isCanceledError(result) then
-    LrErrors.throwCanceled()
-  end
-
-  logger:error("Photo", photoId, "failed to publish", result)
-  return Utils.throw("exception", { tostring(result) })
 end
 
 --- The work left once photos have been published, done even if publishing is
@@ -1239,12 +1294,140 @@ local function publishPhotos(exportContext, scope, session)
   runCleanUp(session)
 end
 
+------------------------ Exporting
+
+--- Uploads an exported photo and adds it to the album, if there is one. An
+--- export keeps no link between the photo and its asset, so the upload has no
+--- "LrNoodle" metadata and a duplicate asset is used as it is.
+---@param api API
+---@param assets AssetChecker
+---@param albumId string? The album chosen for the export, if any.
+---@param rendition LrExportRendition
+---@param path string
+---@param settings MetadataSettings
+---@param tracker UploadTracker
+---@return string | Error # The asset's ID.
+local function exportRendition(api, assets, albumId, rendition, path, settings, tracker)
+  local photoId = rendition.photo.localIdentifier
+
+  local uploaded = uploadFile(api, rendition, path, settings, nil, tracker)
+  if Utils.isError(uploaded) then
+    return Utils.error(uploaded)
+  end
+  local result = Utils.result(uploaded) --[[@as UploadResult]]
+
+  if result.status == "duplicate" then
+    -- It may be in the trash, which the server doesn't report.
+    logger:debug("Photo", photoId, "matched existing asset", result.id, "so using it with its existing metadata")
+    local exists = assets.ensure(result.id)
+    if Utils.isError(exists) then
+      logger:debug("Photo", photoId, "failed to check existing asset", result.id, Utils.errorString(exists))
+      return Utils.error(exists)
+    end
+  end
+
+  if albumId then
+    local added = addToAlbum(api, photoId, albumId, result.id)
+    if Utils.isError(added) then
+      return Utils.error(added)
+    end
+
+    logger:debug("Photo", photoId, "exported as asset", result.id, "in album", albumId)
+  else
+    logger:debug("Photo", photoId, "exported as asset", result.id, "without an album")
+  end
+
+  return result.id
+end
+
+-- The steps exportPhotos reports progress for: checking the album, then
+-- rendering and uploading.
+local EXPORT_STEPS = 10
+local EXPORT_UPLOAD_STEPS = 9
+
+--- Uploads the photos of a plain export. Nothing is recorded in the catalog.
+---@param exportContext LrExportContext
+---@param scope ProgressScope
+local function exportPhotos(exportContext, scope)
+  local exportSession = exportContext.exportSession
+  local settings = exportContext.propertyTable --[[@as PublishSettings]]
+  local api = API.new(settings)
+
+  ---@type string?
+  local albumId
+  if settings.exportToAlbum == true then
+    if isBlank(settings.exportAlbumId) then
+      logger:warn("The export has no album chosen")
+      error(Utils.errorString(Utils.throw("noExportAlbum")))
+    end
+
+    albumId = settings.exportAlbumId
+    local album = api:getAlbum(albumId --[[@as string]])
+    if Utils.isError(album) then
+      if Utils.error(album).code == "notFound" then
+        logger:warn("The export's album no longer exists on the server", albumId)
+        error(Utils.errorString(Utils.throw("exportAlbumMissing")))
+      end
+      logger:warn("Failed to check the export's album", albumId, Utils.errorString(album))
+      error(Utils.errorString(album))
+    end
+    logger:debug("Exporting to album", albumId)
+  else
+    logger:debug("Exporting without an album")
+  end
+
+  scope:advance()
+
+  exportContext:startRendering()
+
+  local assets = assetChecker(api)
+
+  scope:childScope(exportSession:countRenditions(), function(renditionScope)
+    for _, rendition in renditionScope:iter(exportSession:renditions()) do
+      local photoId = rendition.photo.localIdentifier
+      local success, pathOrMessage = rendition:waitForRender()
+
+      if not success then
+        logger:debug("Photo", photoId, "failed to render", pathOrMessage)
+        rendition:uploadFailed(pathOrMessage or Utils.errorString(Utils.throw("renderFailed")))
+      else
+        local result = protectUpload(api, photoId, "export", function(tracker)
+          return exportRendition(
+            api,
+            assets,
+            albumId,
+            rendition,
+            pathOrMessage,
+            exportContext.propertyTable --[[@as MetadataSettings]],
+            tracker
+          )
+        end)
+
+        if Utils.isError(result) then
+          rendition:uploadFailed(Utils.errorString(result))
+        end
+      end
+    end
+  end, EXPORT_UPLOAD_STEPS)
+end
+
 ---@param context LrFunctionContext
 ---@param exportContext LrExportContext
 function Provider.processRenderedPhotos(context, exportContext)
   Utils.logFailures(context, logger, "processRenderedPhotos")
 
   local photoCount = exportContext.exportSession:countRenditions()
+
+  if not exportContext.publishService then
+    local exportTitle = photoCount > 1
+        and LOC("$$$/LrNoodle/Export/Progress=Exporting ^1 photos to Noodle Gallery", photoCount)
+      or LOC("$$$/LrNoodle/Export/ProgressOne=Exporting one photo to Noodle Gallery")
+
+    ProgressScope.forExportContext(exportTitle, EXPORT_STEPS, exportContext, function(scope)
+      exportPhotos(exportContext, scope)
+    end)
+    return
+  end
 
   local title = photoCount > 1
       and LOC("$$$/LrNoodle/Publish/Progress=Publishing ^1 photos to Noodle Gallery", photoCount)
@@ -1994,6 +2177,182 @@ end
 ---@type { [table]: number }
 local latestCheck = setmetatable({}, { __mode = "k" })
 
+--- Whether the settings dialog is for a plain export rather than a publish
+--- service.
+---@param propertyTable table
+---@return boolean
+local function isExportDialog(propertyTable)
+  return propertyTable.LR_isExportForPublish ~= true
+end
+
+--- Stops exporting while the connection isn't working or, for an export to
+--- an album, no album is chosen.
+---@param propertyTable table
+local function updateCantExport(propertyTable)
+  local reason = propertyTable.connectionProblem
+  if
+    not reason
+    and isExportDialog(propertyTable)
+    and propertyTable.exportToAlbum == true
+    and isBlank(propertyTable.exportAlbumId)
+  then
+    reason = Utils.errorString(Utils.throw("noExportAlbum"))
+  end
+  propertyTable.LR_cantExportBecause = reason
+end
+
+---@param title string
+---@param value string
+---@return { title: string, value: string }
+local function popupItem(title, value)
+  return { title = title, value = value }
+end
+
+--- Sorts popup items by title, ignoring case.
+---@param items { title: string, value: string }[]
+local function sortItems(items)
+  table.sort(items, function(a, b)
+    return string.lower(a.title) < string.lower(b.title)
+  end)
+end
+
+--- The gallery's albums as popup items, sorted by name.
+---@param publishSettings PublishSettings
+---@return { title: string, value: string }[] | Error
+local function loadAlbums(publishSettings)
+  local result = API.new(publishSettings):getAlbums()
+  if Utils.isError(result) then
+    logger:warn("Failed to load the gallery's albums", Utils.errorString(result))
+    return Utils.error(result)
+  end
+
+  ---@type { title: string, value: string }[]
+  local items = {}
+  for _, album in
+    ipairs(Utils.result(result) --[[@as Album[] ]])
+  do
+    table.insert(items, popupItem(album.albumName, album.id))
+  end
+  sortItems(items)
+  logger:debug("Loaded", #items, "albums from the gallery")
+
+  return items
+end
+
+--- Shows the export's albums in its popup. A chosen album that isn't one of
+--- them is kept, shown as an unknown album, so exporting fails clearly.
+---@param propertyTable table
+---@param items { title: string, value: string }[]
+local function setExportAlbumItems(propertyTable, items)
+  local chosen = propertyTable.exportAlbumId
+  if not isBlank(chosen) then
+    local found = false
+    for _, item in ipairs(items) do
+      if item.value == chosen then
+        found = true
+      end
+    end
+
+    if not found then
+      logger:debug("The export's album", chosen, "isn't one of the gallery's albums")
+      table.insert(items, 1, popupItem(LOC("$$$/LrNoodle/Export/UnknownAlbum=Unknown album"), chosen))
+    end
+  end
+
+  propertyTable.exportAlbumItems = items
+end
+
+--- Loads the gallery's albums into the export's album popup.
+---@param propertyTable table
+---@param settings PublishSettings
+---@param isCurrent fun(): boolean Whether the connection check that loads them is still the latest.
+local function loadExportAlbums(propertyTable, settings, isCurrent)
+  propertyTable.exportAlbumStatus = LOC("$$$/LrNoodle/Collection/Loading=Loading the gallery's albums…")
+
+  local loaded = loadAlbums(settings)
+  if not isCurrent() then
+    logger:debug("Ignoring albums loaded by an outdated connection check for", settings.url)
+    return
+  end
+
+  if Utils.isError(loaded) then
+    propertyTable.exportAlbumStatus = Utils.errorString(loaded)
+    return
+  end
+
+  setExportAlbumItems(propertyTable, Utils.result(loaded) --[[@as { title: string, value: string }[] ]])
+  propertyTable.exportAlbumStatus = ""
+end
+
+--- The New Album dialog's name field.
+---@class NewAlbumProperties : LrObservableTable
+---@field albumName string
+
+--- Asks for a name and creates a new album in the gallery straight away,
+--- choosing it for the export. The album stays even if the export is
+--- cancelled.
+---@param propertyTable table
+local function newExportAlbum(propertyTable)
+  -- The API key must only be sent once the connection check has passed.
+  if propertyTable.connectionProblem then
+    logger:debug("Not creating a new album for the export until the connection works")
+    return
+  end
+
+  Utils.runAsync(logger, "newExportAlbum", function(context)
+    local f = LrView.osFactory()
+    local properties = LrBinding.makePropertyTable(context) --[[@as NewAlbumProperties]]
+    properties.albumName = ""
+
+    local button = LrDialogs.presentModalDialog({
+      title = LOC("$$$/LrNoodle/Export/NewAlbum/Title=New Album"),
+      contents = f:row({
+        bind_to_object = properties,
+        spacing = f:label_spacing(),
+
+        f:static_text({
+          title = LOC("$$$/LrNoodle/Collection/NameLabel=Album name:"),
+        }),
+
+        f:edit_field({
+          width_in_chars = 30,
+          immediate = true,
+          value = bind("albumName"),
+        }),
+      }),
+      actionVerb = LOC("$$$/LrNoodle/Export/NewAlbum/Create=Create"),
+    })
+
+    local name = string.match(properties.albumName or "", "^%s*(.-)%s*$")
+    if button ~= "ok" or name == "" then
+      logger:debug("Not creating a new album for the export")
+      return
+    end
+
+    propertyTable.exportAlbumStatus = LOC("$$$/LrNoodle/Export/NewAlbum/Creating=Creating the album…")
+    local album = API.new({ url = propertyTable.url, apiKey = propertyTable.apiKey }):createAlbum(name)
+    if Utils.isError(album) then
+      logger:warn("Failed to create an album for the export", Utils.errorString(album))
+      propertyTable.exportAlbumStatus = Utils.errorString(album)
+      return
+    end
+
+    local created = Utils.result(album) --[[@as Album]]
+    logger:debug("Created album", created.id, created.albumName, "for the export")
+
+    ---@type { title: string, value: string }[]
+    local items = { popupItem(created.albumName, created.id) }
+    for _, item in ipairs(propertyTable.exportAlbumItems or {}) do
+      table.insert(items, item)
+    end
+    sortItems(items)
+
+    propertyTable.exportAlbumItems = items
+    propertyTable.exportAlbumId = created.id
+    propertyTable.exportAlbumStatus = ""
+  end)
+end
+
 ---@param propertyTable table
 local function verifySettings(propertyTable)
   local check = (latestCheck[propertyTable] or 0) + 1
@@ -2002,7 +2361,8 @@ local function verifySettings(propertyTable)
   ---@param message string?
   local function setError(message)
     propertyTable.error = message or ""
-    propertyTable.LR_cantExportBecause = message
+    propertyTable.connectionProblem = message
+    updateCantExport(propertyTable)
   end
 
   if not isValidUrl(propertyTable.url or "") then
@@ -2016,7 +2376,8 @@ local function verifySettings(propertyTable)
   end
 
   propertyTable.error = ""
-  propertyTable.LR_cantExportBecause = LOC("$$$/LrNoodle/Settings/Checking=Checking connection to the gallery")
+  propertyTable.connectionProblem = LOC("$$$/LrNoodle/Settings/Checking=Checking connection to the gallery")
+  updateCantExport(propertyTable)
 
   ---@type PublishSettings
   local settings = { url = propertyTable.url, apiKey = propertyTable.apiKey }
@@ -2031,8 +2392,15 @@ local function verifySettings(propertyTable)
 
     if Utils.isError(result) then
       setError(Utils.errorString(result))
-    else
-      setError(nil)
+      return
+    end
+
+    setError(nil)
+
+    if isExportDialog(propertyTable) then
+      loadExportAlbums(propertyTable, settings, function()
+        return latestCheck[propertyTable] == check
+      end)
     end
   end)
 end
@@ -2050,8 +2418,10 @@ end
 function Provider.startDialog(propertyTable)
   propertyTable.error = ""
 
-  -- Defaults for new services.
-  if not propertyTable.LR_editingExistingPublishConnection then
+  local isExport = isExportDialog(propertyTable)
+
+  -- Defaults for new services. An export keeps the person's format settings.
+  if not isExport and not propertyTable.LR_editingExistingPublishConnection then
     propertyTable.LR_format = "JPEG"
     propertyTable.LR_jpeg_quality = 0.9
 
@@ -2065,9 +2435,16 @@ function Provider.startDialog(propertyTable)
   end
 
   -- Identifies the assets this service uploads. It is only kept if the
-  -- settings are saved.
-  if (propertyTable.serviceId or "") == "" then
+  -- settings are saved. Exports don't need one.
+  if not isExport and (propertyTable.serviceId or "") == "" then
     propertyTable.serviceId = Utils.generateUuid()
+  end
+
+  if isExport then
+    propertyTable.exportAlbumStatus = ""
+    setExportAlbumItems(propertyTable, {})
+    propertyTable:addObserver("exportToAlbum", updateCantExport)
+    propertyTable:addObserver("exportAlbumId", updateCantExport)
   end
 
   if propertyTable.url and propertyTable.url ~= "" then
@@ -2103,11 +2480,94 @@ function Provider.endDialog(propertyTable, why)
   end
 end
 
+--- The section choosing an album for a plain export.
+---@param f LrViewFactory
+---@param propertyTable table
+---@return table
+local function exportAlbumSection(f, propertyTable)
+  return {
+    title = LOC("$$$/LrNoodle/Export/Album/Title=Album"),
+
+    f:column({
+      fill_horizontal = 1,
+      spacing = f:control_spacing(),
+
+      f:checkbox({
+        title = LOC("$$$/LrNoodle/Collection/Album=Add photos to an album in the gallery"),
+        value = bind("exportToAlbum"),
+      }),
+
+      -- Rows and columns don't support visible, so views wrap anything to hide.
+      f:view({
+        fill_horizontal = 1,
+        visible = bind("exportToAlbum"),
+
+        f:column({
+          fill_horizontal = 1,
+          spacing = f:control_spacing(),
+
+          f:row({
+            spacing = f:label_spacing(),
+
+            f:static_text({
+              title = LOC("$$$/LrNoodle/Collection/AlbumLabel=Album:"),
+              alignment = "right",
+              width = LrView.share("label_width"),
+            }),
+
+            f:popup_menu({
+              width_in_chars = 30,
+              items = bind("exportAlbumItems"),
+              value = bind("exportAlbumId"),
+            }),
+
+            f:push_button({
+              title = LOC("$$$/LrNoodle/Export/NewAlbum/Button=New Album…"),
+              enabled = bind({
+                key = "connectionProblem",
+                transform = function(value)
+                  return value == nil
+                end,
+              }),
+              action = function()
+                newExportAlbum(propertyTable)
+              end,
+            }),
+          }),
+
+          f:view({
+            fill_horizontal = 1,
+            visible = bind({
+              key = "exportAlbumStatus",
+              transform = function(value)
+                return not isBlank(value)
+              end,
+            }),
+
+            f:row({
+              spacing = f:label_spacing(),
+
+              f:spacer({
+                width = LrView.share("label_width"),
+              }),
+
+              f:static_text({
+                fill_horizontal = 1,
+                title = bind("exportAlbumStatus"),
+              }),
+            }),
+          }),
+        }),
+      }),
+    }),
+  }
+end
+
 ---@param f LrViewFactory
 ---@param propertyTable table
 ---@return table[]
-function Provider.sectionsForTopOfDialog(f, propertyTable) -- luacheck: ignore propertyTable
-  return {
+function Provider.sectionsForTopOfDialog(f, propertyTable)
+  local sections = {
     {
       title = LOC("$$$/LrNoodle/Settings/Title=Noodle Gallery"),
 
@@ -2180,6 +2640,12 @@ function Provider.sectionsForTopOfDialog(f, propertyTable) -- luacheck: ignore p
       }),
     },
   }
+
+  if isExportDialog(propertyTable) then
+    table.insert(sections, exportAlbumSection(f, propertyTable))
+  end
+
+  return sections
 end
 
 -- How often the task holding a collection dialog's albums checks whether the
@@ -2216,26 +2682,21 @@ end
 --- creates a new one.
 ---@param publishSettings PublishSettings
 ---@param albums AlbumProperties
-local function loadAlbums(publishSettings, albums)
+local function loadCollectionAlbums(publishSettings, albums)
   albums.status = LOC("$$$/LrNoodle/Collection/Loading=Loading the gallery's albums…")
 
-  local result = API.new(publishSettings):getAlbums()
-  if Utils.isError(result) then
-    logger:warn("Failed to load the gallery's albums", Utils.errorString(result))
-    albums.status = Utils.errorString(result)
+  local loaded = loadAlbums(publishSettings)
+  if Utils.isError(loaded) then
+    albums.status = Utils.errorString(loaded)
     return
   end
 
-  local list = Utils.result(result) --[[@as Album[] ]]
-  table.sort(list, function(a, b)
-    return string.lower(a.albumName) < string.lower(b.albumName)
-  end)
-
   local items = { albums.items[1] }
-  for _, album in ipairs(list) do
-    table.insert(items, { title = album.albumName, value = album.id })
+  for _, item in
+    ipairs(Utils.result(loaded) --[[@as { title: string, value: string }[] ]])
+  do
+    table.insert(items, item)
   end
-  logger:debug("Loaded", #list, "albums from the gallery")
 
   albums.items = items
   albums.status = ""
@@ -2261,7 +2722,7 @@ local function albumProperties(publishSettings, settings)
     albums.status = ""
     dialog.albums = albums
 
-    loadAlbums(publishSettings, albums)
+    loadCollectionAlbums(publishSettings, albums)
 
     while not dialog.closed do
       LrTasks.sleep(DIALOG_POLL_SECONDS)

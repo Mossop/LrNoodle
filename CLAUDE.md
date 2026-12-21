@@ -6,8 +6,8 @@ Immich compatible; the spec is at `https://gallery.clantownsend.com/api/spec.jso
 ## Layout
 
 - `LrNoodle.lrdevplugin/`
-  - `Provider.lua`: the publish service provider. Lightroom callbacks, the settings dialog, and the
-    publishing, deletion, album and verification logic.
+  - `Provider.lua`: the export and publish service provider. Lightroom callbacks, the settings dialog, and
+    the exporting, publishing, deletion, album and verification logic.
   - `VerifyRemote.lua`: the Verify Remote Status menu item. Runs `Provider.verifyService` for each of the
     plugin's publish services and reports the result.
   - `UpdateMetadata.lua`: the Update Metadata in Gallery menu item. Runs `Provider.updateMetadata` for the
@@ -146,6 +146,28 @@ Use mise tasks, not the tools directly: `mise r test`, `mise r stylua`, `mise r 
 - Removing photos or deleting a collection moves assets to the trash only if no other photo in any
   collection of the service still uses them, and `withoutAssetsUsedElsewhere` finds them in no shared space
   and no album other than the collection's own. If those checks fail the assets are kept.
+
+## Export design
+
+- One provider serves both plain exports and publish services (`supportsIncrementalPublish = true`). The
+  settings dialog tells them apart with `LR_isExportForPublish`, and `processRenderedPhotos` by
+  `exportContext.publishService` being nil, in which case `exportPhotos` runs instead of the publish path.
+- Exports don't generate a `serviceId` and never get the new-service format defaults.
+- An export only shows the Album section: `exportToAlbum` and `exportAlbumId`. The album list loads when a
+  connection check succeeds. A saved album missing from the list stays chosen, shown as "Unknown album".
+  `LR_cantExportBecause` comes from `updateCantExport`, combining the connection check and a missing album
+  choice. The main dialog's property table is used directly; it doesn't need a task keeping it alive.
+- New Album… creates the album on the server immediately. It stays if the export is cancelled.
+- The album is stored by ID. If it no longer exists, or can't be checked, the whole export fails before
+  rendering.
+- Exported uploads have no `LrNoodle` metadata and nothing is recorded in the catalog, so the export keeps
+  no link between photo and asset.
+- A duplicate upload response is used as it is: restored from the trash if needed, its metadata left
+  alone, and never deleted. A publish service that later uploads the same file takes it over like any
+  duplicate.
+- `protectUpload` covers each exported photo as it does each published one: if anything fails, including
+  exceptions and cancellation, an asset created by its upload is permanently deleted and the photo fails.
+  The other photos carry on.
 
 ## Immich compatibility
 

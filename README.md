@@ -93,6 +93,26 @@ The API key can be given every permission, or limited to just the ones the plugi
 - **Errors**: if publishing a photo fails part way through, anything uploaded for it is removed again so
   nothing is left behind in the gallery.
 
+## Exporting
+
+You can also upload photos once without a publish service: choose **File → Export**, pick **Noodle
+Gallery** under Export To, and enter the gallery's address and API key as for a publish service. Photos and
+videos are uploaded with the same metadata, sidecars and person tag settings as publishing. An export
+doesn't change your format settings.
+
+- **Albums**: in the Album section, tick **Add photos to an album in the gallery** and choose one of the
+  gallery's albums. **New Album…** asks for a name and creates the album in the gallery straight away, even
+  if you then cancel the export. The album is remembered by the gallery's ID for it, so renaming it in the
+  gallery is fine, but if it has been deleted the whole export fails without uploading anything.
+- **No link to the photo**: an export keeps no record of what it uploaded. Exporting a photo again uploads
+  it again, unless the file is identical to one already in the gallery (see Duplicates below), and changing
+  or removing it in Lightroom doesn't touch the gallery.
+- **Duplicates**: if the gallery already has an identical file, that asset is used, restored from the trash
+  if needed, and added to the album. Its metadata is left as it is. If a publish service later uploads the
+  same file, it takes that asset over like any other duplicate (see [Publishing](#publishing)).
+- **Errors**: if a photo fails part way through, an asset uploaded for it is permanently deleted again. An
+  existing duplicate asset is never deleted. The other photos are still exported.
+
 ## Removing photos and collections
 
 - Removing a photo from a collection removes it from that collection's album, if it has one, unless another

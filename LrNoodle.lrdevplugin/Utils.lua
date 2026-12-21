@@ -17,6 +17,8 @@ local ERROR_CODES = {
   sidecarWrite = "Could not write the metadata file: ^1",
   invalidJson = "The gallery returned an invalid response.",
   noServiceId = "Open and save this publish service's settings before publishing.",
+  noExportAlbum = "Choose an album to add the photos to.",
+  exportAlbumMissing = "The album chosen for this export no longer exists in the gallery.",
   exception = "An unexpected error occurred: ^1",
 }
 

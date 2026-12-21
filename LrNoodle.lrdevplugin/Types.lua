@@ -1,12 +1,15 @@
 ---@meta
 
----@class PublishSettings
+---@class PublishSettings The settings of a publish service or a plain export.
 ---@field url string The base address of the gallery.
 ---@field apiKey string? An API key for the gallery. Only present while editing the settings, otherwise it is
 ---retrieved from the password storage.
 ---@field serviceId string? A random UUID identifying the publish service, created when its settings are first
 ---opened. Services created before it was added have none until their settings are saved.
 ---@field apiKeyChanged number? When the API key was last edited, so that Lightroom enables saving the settings.
+---@field exportToAlbum boolean? Plain exports only: whether to add the exported photos to an album in the gallery.
+---@field exportAlbumId string? Plain exports only: the ID of the album to add the exported photos to. Exporting
+---fails if the album no longer exists.
 
 ---@class CollectionSettings Stored with each published collection.
 ---@field publishToAlbum boolean? Whether the collection's photos are added to an album in the gallery. Chosen

@@ -262,12 +262,24 @@ function M.reset()
     onSleep = function()
       error("Unexpected LrTasks.sleep")
     end,
+    -- Called by LrDialogs.presentModalDialog with its arguments. Returns the
+    -- button that dismisses the dialog.
+    onModalDialog = function()
+      return "cancel"
+    end,
   }
 
   -- Every message shown with LrDialogs.message: { message, info, style }
   M.dialogs = {}
   M.modules.LrDialogs.message = function(message, info, style)
     table.insert(M.dialogs, { message = message, info = info, style = style })
+  end
+  -- Every dialog shown with LrDialogs.presentModalDialog, as its arguments.
+  -- It is dismissed with the button M.state.onModalDialog returns.
+  M.modalDialogs = {}
+  M.modules.LrDialogs.presentModalDialog = function(args)
+    table.insert(M.modalDialogs, args)
+    return M.state.onModalDialog(args)
   end
 
   M.catalog = {
@@ -423,6 +435,18 @@ function M.reset()
 
   modules.LrView.bind = function(key)
     return { bind = key }
+  end
+  -- A view factory whose views are their arguments, marked with their kind.
+  modules.LrView.osFactory = function()
+    return setmetatable({}, {
+      __index = function(_, kind)
+        return function(_, args)
+          args = args or {}
+          args.kind = kind
+          return args
+        end
+      end,
+    })
   end
   modules.LrView.share = function(key)
     return { share = key }

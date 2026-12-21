@@ -6,8 +6,10 @@ local ProgressScope = require("ProgressScope")
 
 local settings = { url = "https://gallery.example.com", apiKey = "secret", serviceId = "service-uuid" }
 
+-- A settings dialog's property table. It is a publish service's unless the
+-- values set LR_isExportForPublish to false.
 local function newPropertyTable(values)
-  local properties = { observers = {} }
+  local properties = { observers = {}, LR_isExportForPublish = true }
   for k, v in pairs(values) do
     properties[k] = v
   end
@@ -57,6 +59,41 @@ local function chunk(index, name)
     end
   end
   return nil
+end
+
+-- A view factory whose views are their arguments, marked with their kind.
+local f = lr.modules.LrView.osFactory()
+
+-- The first view of the given kind.
+local function find(view, kind)
+  if type(view) ~= "table" then
+    return nil
+  end
+  if view.kind == kind then
+    return view
+  end
+  for _, child in ipairs(view) do
+    local found = find(child, kind)
+    if found then
+      return found
+    end
+  end
+  return nil
+end
+
+-- Every static text's title.
+local function texts(view, result)
+  result = result or {}
+  if type(view) ~= "table" then
+    return result
+  end
+  if view.kind == "static_text" then
+    table.insert(result, view.title)
+  end
+  for _, child in ipairs(view) do
+    texts(child, result)
+  end
+  return result
 end
 
 -- Responds to the check that the collection's album exists.
@@ -305,52 +342,228 @@ describe("Provider", function()
         assert.are_not.equal("apiKey", field.key)
       end
     end)
+
+    it("only shows the album section for exports", function()
+      local publishSections = Provider.sectionsForTopOfDialog(f, newPropertyTable({}))
+      assert.are.equal(1, #publishSections)
+
+      local sections = Provider.sectionsForTopOfDialog(f, newPropertyTable({ LR_isExportForPublish = false }))
+      assert.are.equal(2, #sections)
+      assert.are.equal("Album", sections[2].title)
+      assert.are.same({ bind = "exportToAlbum" }, find(sections[2], "checkbox").value)
+      local popup = assert(find(sections[2], "popup_menu"))
+      assert.are.same({ bind = "exportAlbumItems" }, popup.items)
+      assert.are.same({ bind = "exportAlbumId" }, popup.value)
+    end)
+
+    describe("for an export", function()
+      local function exportProperties(values)
+        values.url = values.url or "https://gallery.example.com"
+        values.LR_isExportForPublish = false
+        return newPropertyTable(values)
+      end
+
+      it("doesn't create a service ID or change the format settings", function()
+        lr.respondJson(200, { id = "user" })
+        lr.respondJson(200, {})
+        local properties = exportProperties({ serviceId = "", LR_format = "PNG" })
+        Provider.startDialog(properties)
+
+        assert.are.equal("", properties.serviceId)
+        assert.are.equal("PNG", properties.LR_format)
+        assert.is_nil(properties.LR_jpeg_quality)
+        assert.is_nil(properties.LR_includeVideoFiles)
+        assert.is_nil(properties.LR_videoPreset)
+      end)
+
+      it("loads the gallery's albums once connected", function()
+        lr.respondJson(200, { id = "user" })
+        lr.respondJson(200, {
+          { id = "b", albumName = "beach" },
+          { id = "a", albumName = "Alps" },
+        })
+        local properties = exportProperties({ exportAlbumId = "b" })
+        Provider.startDialog(properties)
+
+        assert.are.same({ "GET /users/me", "GET /albums" }, calls())
+        assert.are.same({
+          { title = "Alps", value = "a" },
+          { title = "beach", value = "b" },
+        }, properties.exportAlbumItems)
+        assert.are.equal("", properties.exportAlbumStatus)
+        assert.are.equal("b", properties.exportAlbumId)
+      end)
+
+      it("doesn't load albums for a publish service", function()
+        lr.respondJson(200, { id = "user" })
+        Provider.startDialog(newPropertyTable({ url = "https://gallery.example.com" }))
+
+        assert.are.same({ "GET /users/me" }, calls())
+      end)
+
+      it("keeps a chosen album missing from the gallery as an unknown album", function()
+        lr.respondJson(200, { id = "user" })
+        lr.respondJson(200, { { id = "a", albumName = "Alps" } })
+        local properties = exportProperties({ exportAlbumId = "gone" })
+        Provider.startDialog(properties)
+
+        assert.are.same({
+          { title = "Unknown album", value = "gone" },
+          { title = "Alps", value = "a" },
+        }, properties.exportAlbumItems)
+        assert.are.equal("gone", properties.exportAlbumId)
+      end)
+
+      it("shows a failure to load the albums", function()
+        lr.respondJson(200, { id = "user" })
+        lr.respond({ status = 500 })
+        local properties = exportProperties({})
+        Provider.startDialog(properties)
+
+        assert.are.same({}, properties.exportAlbumItems)
+        assert.are.equal("The gallery returned an error: 500", properties.exportAlbumStatus)
+      end)
+
+      it("reloads the albums when the connection settings change", function()
+        lr.respond({ status = 401 })
+        local properties = exportProperties({})
+        Provider.startDialog(properties)
+        assert.are.same({ "GET /users/me" }, calls())
+
+        lr.respondJson(200, { id = "user" })
+        lr.respondJson(200, { { id = "a", albumName = "Alps" } })
+        properties.apiKey = "better"
+        properties.observers.apiKey(properties)
+
+        assert.are.same({ "GET /users/me", "GET /users/me", "GET /albums" }, calls())
+        assert.are.same({ { title = "Alps", value = "a" } }, properties.exportAlbumItems)
+      end)
+
+      it("can't export to an album until one is chosen", function()
+        lr.respondJson(200, { id = "user" })
+        lr.respondJson(200, { { id = "a", albumName = "Alps" } })
+        local properties = exportProperties({ exportToAlbum = false, exportAlbumId = "" })
+        Provider.startDialog(properties)
+        assert.is_nil(properties.LR_cantExportBecause)
+
+        properties.exportToAlbum = true
+        properties.observers.exportToAlbum(properties)
+        assert.are.equal("Choose an album to add the photos to.", properties.LR_cantExportBecause)
+
+        properties.exportAlbumId = "a"
+        properties.observers.exportAlbumId(properties)
+        assert.is_nil(properties.LR_cantExportBecause)
+
+        properties.exportAlbumId = ""
+        properties.observers.exportAlbumId(properties)
+        properties.exportToAlbum = false
+        properties.observers.exportToAlbum(properties)
+        assert.is_nil(properties.LR_cantExportBecause)
+      end)
+
+      it("reports connection problems before a missing album, without losing either", function()
+        lr.respond({ status = 401 })
+        local properties = exportProperties({ exportToAlbum = true, exportAlbumId = "" })
+        Provider.startDialog(properties)
+        assert.are.equal("The API key was rejected by the gallery.", properties.LR_cantExportBecause)
+
+        properties.exportAlbumId = "a"
+        properties.observers.exportAlbumId(properties)
+        assert.are.equal("The API key was rejected by the gallery.", properties.LR_cantExportBecause)
+        properties.exportAlbumId = ""
+        properties.observers.exportAlbumId(properties)
+
+        lr.respondJson(200, { id = "user" })
+        lr.respondJson(200, {})
+        properties.apiKey = "better"
+        properties.observers.apiKey(properties)
+        assert.are.equal("Choose an album to add the photos to.", properties.LR_cantExportBecause)
+      end)
+
+      it("only offers a new album once the connection works", function()
+        local properties = exportProperties({ url = "http://gallery.example.com", apiKey = "secret" })
+        Provider.startDialog(properties)
+        lr.state.onModalDialog = function(args)
+          args.contents.bind_to_object.albumName = "Trip"
+          return "ok"
+        end
+
+        local sections = Provider.sectionsForTopOfDialog(f, properties)
+        local button = assert(find(sections[2], "push_button"))
+        assert.are.equal("connectionProblem", button.enabled.bind.key)
+        assert.is_false(button.enabled.bind.transform(properties.connectionProblem))
+        assert.is_true(button.enabled.bind.transform(nil))
+
+        button.action()
+
+        assert.are.equal(0, #lr.modalDialogs)
+        assert.are.equal(0, #lr.http.requests)
+      end)
+
+      describe("New Album button", function()
+        local properties
+
+        before_each(function()
+          lr.respondJson(200, { id = "user" })
+          lr.respondJson(200, {
+            { id = "b", albumName = "beach" },
+            { id = "a", albumName = "Alps" },
+          })
+          properties = exportProperties({ exportToAlbum = true, exportAlbumId = "" })
+          Provider.startDialog(properties)
+        end)
+
+        local function click()
+          local sections = Provider.sectionsForTopOfDialog(f, properties)
+          assert(find(sections[2], "push_button")).action()
+        end
+
+        it("creates the album straight away and chooses it", function()
+          lr.state.onModalDialog = function(args)
+            args.contents.bind_to_object.albumName = " Trip "
+            return "ok"
+          end
+          lr.respondJson(201, { id = "trip", albumName = "Trip" })
+
+          click()
+
+          assert.are.equal(1, #lr.modalDialogs)
+          assert.are.same({ "GET /users/me", "GET /albums", "POST /albums" }, calls())
+          assert.are.same({ albumName = "Trip" }, requestBody(3))
+          assert.are.same({
+            { title = "Alps", value = "a" },
+            { title = "beach", value = "b" },
+            { title = "Trip", value = "trip" },
+          }, properties.exportAlbumItems)
+          assert.are.equal("trip", properties.exportAlbumId)
+          assert.are.equal("", properties.exportAlbumStatus)
+        end)
+
+        it("does nothing when cancelled", function()
+          click()
+
+          assert.are.equal(1, #lr.modalDialogs)
+          assert.are.same({ "GET /users/me", "GET /albums" }, calls())
+          assert.are.equal("", properties.exportAlbumId)
+        end)
+
+        it("shows a failure to create the album", function()
+          lr.state.onModalDialog = function(args)
+            args.contents.bind_to_object.albumName = "Trip"
+            return "ok"
+          end
+          lr.respond({ status = 500 })
+
+          click()
+
+          assert.are.equal("The gallery returned an error: 500", properties.exportAlbumStatus)
+          assert.are.equal("", properties.exportAlbumId)
+        end)
+      end)
+    end)
   end)
 
   describe("viewForCollectionSettings", function()
-    -- A view factory whose views are their arguments, marked with their kind.
-    local f = setmetatable({}, {
-      __index = function(_, kind)
-        return function(_, args)
-          args = args or {}
-          args.kind = kind
-          return args
-        end
-      end,
-    })
-
-    -- The first view of the given kind.
-    local function find(view, kind)
-      if type(view) ~= "table" then
-        return nil
-      end
-      if view.kind == kind then
-        return view
-      end
-      for _, child in ipairs(view) do
-        local found = find(child, kind)
-        if found then
-          return found
-        end
-      end
-      return nil
-    end
-
-    -- Every static text's title.
-    local function texts(view, result)
-      result = result or {}
-      if type(view) ~= "table" then
-        return result
-      end
-      if view.kind == "static_text" then
-        table.insert(result, view.title)
-      end
-      for _, child in ipairs(view) do
-        texts(child, result)
-      end
-      return result
-    end
-
     describe("when creating a collection", function()
       local collectionSettings, info, sleeps
 
@@ -2159,6 +2372,316 @@ describe("Provider", function()
       assert.are.equal("asset", renditions[1].recordedId)
       assert.are.equal("existing", renditions[2].recordedId)
       assert.are.equal(0, #lr.logsAt("warn"))
+    end)
+  end)
+
+  describe("exporting", function()
+    -- A plain export has no publish service or collection.
+    local function exportContextFor(renditions, values)
+      local properties = { url = settings.url, apiKey = settings.apiKey }
+      for k, v in pairs(values or {}) do
+        properties[k] = v
+      end
+      return catalog.newExportContext(nil, nil, renditions, properties)
+    end
+
+    local toAlbum = { exportToAlbum = true, exportAlbumId = "album" }
+
+    local function export(exportContext)
+      return lr.modules.LrFunctionContext.pcallWithContext("test", function(context)
+        Provider.processRenderedPhotos(context, exportContext)
+      end)
+    end
+
+    it("is offered alongside publishing", function()
+      assert.is_true(Provider.supportsIncrementalPublish)
+    end)
+
+    it("uploads photos without the plugin's metadata and records nothing", function()
+      local rendition = newRendition(newPhoto(1), nil)
+      local exportContext = exportContextFor({ rendition })
+
+      lr.respondJson(201, { id = "asset", status = "created" })
+
+      assert.is_true(export(exportContext))
+
+      assert.are.same({ "MULTIPART /assets" }, calls())
+      assert.are.equal("/tmp/render/photo1.jpg", chunk(1, "assetData").filePath)
+      assert.are.equal("2001-01-01T00:00:00Z", chunk(1, "fileCreatedAt").value)
+      assert.are.equal("2001-01-02T01:00:00Z", chunk(1, "fileModifiedAt").value)
+      assert.is_nil(chunk(1, "metadata"))
+      assert.is_nil(chunk(1, "sidecarData"))
+      assert.is_true(exportContext.started)
+      assert.is_false(rendition.skipped)
+      assert.is_nil(rendition.recordedId)
+      assert.is_nil(rendition.recordedUrl)
+      assert.is_nil(rendition.failure)
+      assert.is_nil(exportContext.exportSession.remoteCollectionId)
+      assert.is_nil(exportContext.exportSession.remoteCollectionUrl)
+      assert.are.same({}, lr.catalog.writeActions)
+      assert.are.equal("Exporting one photo to Noodle Gallery", lr.progressScopes[1].params.title)
+      assert.is_truthy(lr.logged("Photo 1 exported as asset asset without an album"))
+    end)
+
+    it("adds photos to the chosen album", function()
+      local first = newRendition(newPhoto(1), nil)
+      local second = newRendition(newPhoto(2), nil)
+      local exportContext = exportContextFor({ first, second }, toAlbum)
+
+      albumExists()
+      lr.respondJson(201, { id = "one", status = "created" })
+      lr.respondJson(200, { { id = "one", success = true } })
+      lr.respondJson(201, { id = "two", status = "created" })
+      lr.respondJson(200, { { id = "two", success = false, error = "duplicate" } })
+
+      assert.is_true(export(exportContext))
+
+      assert.are.same({
+        "GET /albums/album",
+        "MULTIPART /assets",
+        "PUT /albums/album/assets",
+        "MULTIPART /assets",
+        "PUT /albums/album/assets",
+      }, calls())
+      assert.are.same({ ids = { "one" } }, requestBody(3))
+      assert.are.same({ ids = { "two" } }, requestBody(5))
+      assert.is_nil(first.failure)
+      assert.is_nil(second.failure)
+      assert.are.equal("Exporting 2 photos to Noodle Gallery", lr.progressScopes[1].params.title)
+      assert.is_truthy(lr.logged("Photo 1 exported as asset one in album album"))
+    end)
+
+    it("uses a duplicate asset as it is, restoring it from the trash", function()
+      local rendition = newRendition(newPhoto(1), nil)
+      local exportContext = exportContextFor({ rendition }, toAlbum)
+
+      albumExists()
+      lr.respondJson(200, { id = "phone", status = "duplicate" })
+      lr.respondJson(200, { id = "phone", isTrashed = true })
+      lr.respond({ status = 200 })
+      lr.respondJson(200, { { id = "phone", success = true } })
+
+      assert.is_true(export(exportContext))
+
+      -- Neither its metadata nor its upload source is changed.
+      assert.are.same({
+        "GET /albums/album",
+        "MULTIPART /assets",
+        "GET /assets/phone",
+        "POST /trash/restore/assets",
+        "PUT /albums/album/assets",
+      }, calls())
+      assert.is_nil(chunk(2, "metadata"))
+      assert.are.same({ ids = { "phone" } }, requestBody(4))
+      assert.are.same({ ids = { "phone" } }, requestBody(5))
+      assert.is_nil(rendition.failure)
+      assert.is_nil(rendition.recordedId)
+      assert.is_truthy(lr.logged("matched existing asset phone so using it with its existing metadata"))
+    end)
+
+    it("deletes a created asset when adding it to the album fails", function()
+      local failing = newRendition(newPhoto(1), nil)
+      local next = newRendition(newPhoto(2), nil)
+      local exportContext = exportContextFor({ failing, next }, toAlbum)
+
+      albumExists()
+      lr.respondJson(201, { id = "asset", status = "created" })
+      lr.respondJson(200, { { id = "asset", success = false, error = "no_permission" } })
+      lr.respond({ status = 204 })
+      lr.respondJson(201, { id = "other", status = "created" })
+      lr.respondJson(200, { { id = "other", success = true } })
+
+      assert.is_true(export(exportContext))
+
+      assert.are.same({
+        "GET /albums/album",
+        "MULTIPART /assets",
+        "PUT /albums/album/assets",
+        "DELETE /assets",
+        "MULTIPART /assets",
+        "PUT /albums/album/assets",
+      }, calls())
+      assert.are.same({ ids = { "asset" }, force = true }, requestBody(4))
+      assert.are.equal("Could not add the photo to the album: no_permission", failing.failure)
+      assert.is_nil(next.failure)
+    end)
+
+    it("never deletes a duplicate asset when adding it to the album fails", function()
+      local rendition = newRendition(newPhoto(1), nil)
+      local exportContext = exportContextFor({ rendition }, toAlbum)
+
+      albumExists()
+      lr.respondJson(200, { id = "phone", status = "duplicate" })
+      lr.respondJson(200, { id = "phone", isTrashed = false })
+      lr.respond({ status = 500 })
+
+      assert.is_true(export(exportContext))
+
+      assert.are.same({ "GET /albums/album", "MULTIPART /assets", "GET /assets/phone", "PUT /albums/album/assets" }, calls())
+      assert.are.equal("The gallery returned an error: 500", rendition.failure)
+    end)
+
+    it("deletes a created asset when an unexpected error occurs", function()
+      local rendition = newRendition(newPhoto(1), nil)
+      local exportContext = exportContextFor({ rendition }, toAlbum)
+      local post = lr.modules.LrHttp.post
+      lr.modules.LrHttp.post = function(url, body, headers, method)
+        if method == "PUT" then
+          error("network exploded")
+        end
+        return post(url, body, headers, method)
+      end
+
+      albumExists()
+      lr.respondJson(201, { id = "asset", status = "created" })
+      lr.respond({ status = 204 })
+
+      assert.is_true(export(exportContext))
+
+      assert.are.same({ "GET /albums/album", "MULTIPART /assets", "DELETE /assets" }, calls())
+      assert.are.same({ ids = { "asset" }, force = true }, requestBody(3))
+      assert.is_truthy(string.find(rendition.failure, "network exploded", 1, true))
+    end)
+
+    it("deletes a created asset when cancelled and still cancels", function()
+      local rendition = newRendition(newPhoto(1), nil)
+      local exportContext = exportContextFor({ rendition }, toAlbum)
+      local post = lr.modules.LrHttp.post
+      lr.modules.LrHttp.post = function(url, body, headers, method)
+        if method == "PUT" then
+          lr.modules.LrErrors.throwCanceled()
+        end
+        return post(url, body, headers, method)
+      end
+
+      albumExists()
+      lr.respondJson(201, { id = "asset", status = "created" })
+      lr.respond({ status = 204 })
+
+      local ok, err = export(exportContext)
+
+      assert.is_false(ok)
+      assert.are.equal(lr.CANCELED, err)
+      assert.are.same({ ids = { "asset" }, force = true }, requestBody(3))
+    end)
+
+    it("fails the whole export when the album no longer exists", function()
+      local rendition = newRendition(newPhoto(1), nil)
+      local exportContext = exportContextFor({ rendition }, toAlbum)
+
+      lr.respond({ status = 400, body = json.encode({ message = "Not found or no album.read access" }) })
+
+      local ok, message = export(exportContext)
+
+      assert.is_false(ok)
+      assert.matches("The album chosen for this export no longer exists in the gallery.", message, 1, true)
+      assert.are.same({ "GET /albums/album" }, calls())
+      assert.is_nil(exportContext.started)
+    end)
+
+    it("fails the whole export when the album can't be checked", function()
+      local exportContext = exportContextFor({ newRendition(newPhoto(1), nil) }, toAlbum)
+
+      lr.respond({ status = 500 })
+
+      local ok, message = export(exportContext)
+
+      assert.is_false(ok)
+      assert.matches("The gallery returned an error: 500", message, 1, true)
+      assert.are.same({ "GET /albums/album" }, calls())
+    end)
+
+    it("fails the whole export when no album is chosen", function()
+      local exportContext =
+        exportContextFor({ newRendition(newPhoto(1), nil) }, { exportToAlbum = true, exportAlbumId = "" })
+
+      local ok, message = export(exportContext)
+
+      assert.is_false(ok)
+      assert.matches("Choose an album to add the photos to.", message, 1, true)
+      assert.are.equal(0, #lr.http.requests)
+    end)
+
+    it("reports photos that failed to render and carries on", function()
+      local broken = newRendition(newPhoto(1), nil)
+      broken.renderSuccess = false
+      local rendition = newRendition(newPhoto(2), nil)
+      local exportContext = exportContextFor({ broken, rendition })
+
+      lr.respondJson(201, { id = "asset", status = "created" })
+
+      assert.is_true(export(exportContext))
+
+      assert.are.same({ "MULTIPART /assets" }, calls())
+      assert.are.equal("render failed", broken.failure)
+      assert.is_nil(rendition.failure)
+    end)
+
+    it("reports upload failures", function()
+      local rendition = newRendition(newPhoto(1), nil)
+      local exportContext = exportContextFor({ rendition })
+
+      lr.respond({ status = 500, body = json.encode({ message = "Disk full" }) })
+
+      assert.is_true(export(exportContext))
+
+      assert.are.equal("The gallery returned an error: Disk full", rendition.failure)
+    end)
+
+    describe("sidecars", function()
+      local render
+
+      -- A rendition rendered to a real file so the sidecar can be written next
+      -- to it.
+      local function newRendered(metadata)
+        local rendition = newRendition(newPhoto(1, metadata), nil)
+        render = os.tmpname()
+        ---@diagnostic disable-next-line: duplicate-set-field
+        function rendition:waitForRender()
+          return true, render
+        end
+        return rendition
+      end
+
+      after_each(function()
+        os.remove(render)
+        os.remove(render .. ".xmp")
+      end)
+
+      it("uploads videos with a sidecar of their metadata", function()
+        local rendition = newRendered({ isVideo = true, rating = 3, formatted = { caption = "Waves" } })
+        local exportContext = exportContextFor({ rendition }, { LR_embeddedMetadataOption = "all" })
+
+        lr.respondJson(201, { id = "asset", status = "created" })
+
+        assert.is_true(export(exportContext))
+
+        local sidecar = chunk(1, "sidecarData")
+        assert.are.equal(render .. ".xmp", sidecar.filePath)
+        assert.is_truthy(string.find(sidecar.content, "<xmp:Rating>3</xmp:Rating>", 1, true))
+        assert.is_truthy(string.find(sidecar.content, "Waves", 1, true))
+        assert.is_nil(chunk(1, "metadata"))
+        assert.is_nil(io.open(render .. ".xmp", "r"))
+      end)
+
+      it("uploads photos with people with a sidecar of their tags", function()
+        local rendition = newRendered({
+          isVideo = false,
+          keywords = { catalog.newKeyword("Alice", nil, true, "person"), catalog.newKeyword("bike") },
+          formatted = { keywordTagsForExport = "Alice, bike" },
+        })
+        local exportContext =
+          exportContextFor({ rendition }, { replacePeopleTags = true, peopleReplacementTag = "Has people" })
+
+        lr.respondJson(201, { id = "asset", status = "created" })
+
+        assert.is_true(export(exportContext))
+
+        local sidecar = chunk(1, "sidecarData")
+        assert.is_truthy(string.find(sidecar.content, "<rdf:li>Has people</rdf:li>", 1, true))
+        assert.is_falsy(string.find(sidecar.content, "Alice", 1, true))
+        assert.is_nil(io.open(render .. ".xmp", "r"))
+      end)
     end)
   end)
 
