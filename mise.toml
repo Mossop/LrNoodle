@@ -5,7 +5,11 @@ lua-language-server = "3.19.2"
 "cargo:lrv" = "latest"
 
 [tasks.setup]
-run = ["luarocks install luacheck", "luarocks install busted"]
+run = [
+  "git clone https://github.com/Mossop/lightroom-lua.git",
+  "luarocks install luacheck",
+  "luarocks install busted",
+]
 
 [tasks.test]
 description = "Run the tests with busted"
