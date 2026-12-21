@@ -45,7 +45,7 @@ Use mise tasks, not the tools directly: `mise r test`, `mise r stylua`, `mise r 
 - `LrPrefs`, `LrPasswords` and similar modules are stubbed in `tests/lr_stubs.lua`. Add a stub there when
   using a new SDK module, and call `lr.reset()` in `before_each`.
 - The SDK docs are in `/Users/dave/workspace/lightroom-lua/LrC_16.0_202611041403-7ac14c66.release_SDK` and
-  the LuaLS definitions in `/Users/dave/workspace/lightroom-lua/library`.
+  the LuaLS definitions in `lightroom-lua/library`.
 
 ## Server quirks
 

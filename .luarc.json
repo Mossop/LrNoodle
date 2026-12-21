@@ -5,7 +5,7 @@
     "import": "require"
   },
   "workspace.library": [
-    "lightroom-lua/library",
+    "${env:LUA_LIBS}",
     "${3rd}/busted/library",
     "${3rd}/luassert/library"
   ]
